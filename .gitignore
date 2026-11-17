@@ -4,4 +4,5 @@ out/
 build/
 *.user
 *.suo
+app.asar
 research/deezer-desktop-8.0.10/
