@@ -1,0 +1,7 @@
+.cache/
+.deps/
+out/
+build/
+*.user
+*.suo
+research/deezer-desktop-8.0.10/
