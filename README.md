@@ -15,9 +15,9 @@ of course it's vibecoded
 
 1. download component from releases (or build by yourself) and install it
 1. go to **File > Preferences > Tools > Deezer** and paste your Deezer ARL
-   > [!IMPORTANT]
-   > this project requires a Deezer account with _Premium or Family subscription_, **free accounts wouldn't be supported**
-1. add **Deezer Library** and **Deezer Search** UI elements using layout edit
+> [!IMPORTANT]
+> this project requires a Deezer account with _Premium or Family subscription_, **free accounts wouldn't be supported**
+3. add **Deezer Library** and **Deezer Search** UI elements using layout edit
 
 ## build
 
