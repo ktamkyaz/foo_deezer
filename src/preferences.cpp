@@ -1,19 +1,17 @@
 #include "native_window.h"
 #include "storage.h"
 #include "deezer_api.h"
+#include "native_services.h"
 #include <SDK/coreDarkMode.h>
 
 namespace foodeez {
 namespace {
-constexpr int id_profiles = 100, id_name = 101, id_arl = 102, id_add = 103, id_remove = 104,
-    id_test = 105;
+constexpr int id_arl = 102, id_test = 105, id_listening_reports = 106;
 struct PreferenceLife { class AccountPreferences* owner = nullptr; };
 
 class AccountPreferences : public preferences_page_instance, public NativeWindow {
 public:
     explicit AccountPreferences(preferences_page_callback::ptr callback) : callback_(callback) {
-        profiles_ = Sessions::get().profiles();
-        selected_key_ = Sessions::get().selected().key;
         life_->owner = this;
     }
     ~AccountPreferences() override {
@@ -28,15 +26,21 @@ public:
             (busy_ ? preferences_state::busy : 0);
     }
     void apply() override {
-        commit_editor();
-        Sessions::get().save(profiles_, selected_key_);
+        auto arl = utf8_from_wide(text(arl_));
+        if (arl != Sessions::get().selected().arl) {
+            Sessions::get().save(std::move(arl));
+            sync_deezer_favorites();
+        }
+        set_listening_reports_enabled(SendMessageW(report_, BM_GETCHECK, 0, 0) == BST_CHECKED);
         changed_ = false; callback_->on_state_changed();
         SetWindowTextW(status_, L"Account settings saved.");
     }
     void reset() override {
         if (job_) job_->aborter.set();
-        profiles_.clear(); selected_key_.clear(); index_ = -1;
-        refill(); changed_ = true; callback_->on_state_changed();
+        set_busy(false);
+        SetWindowTextW(arl_, L"");
+        SendMessageW(report_, BM_SETCHECK, BST_UNCHECKED, 0);
+        changed();
     }
 protected:
     service_base* service_owner() override { return as_service_base(); }
@@ -46,40 +50,26 @@ protected:
     LRESULT message(UINT message, WPARAM wp, LPARAM lp) override {
         switch (message) {
         case WM_CREATE:
-            profile_label_ = control(L"STATIC", L"Active account", 0, 0);
-            combo_ = control(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, id_profiles);
-            add_ = control(L"BUTTON", L"Add", WS_TABSTOP, id_add);
-            remove_ = control(L"BUTTON", L"Remove", WS_TABSTOP, id_remove);
-            name_label_ = control(L"STATIC", L"Name", 0, 0);
-            name_ = control(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, id_name, WS_EX_CLIENTEDGE);
             arl_label_ = control(L"STATIC", L"ARL", 0, 0);
             arl_ = control(L"EDIT", L"", ES_AUTOHSCROLL | ES_PASSWORD | WS_TABSTOP, id_arl, WS_EX_CLIENTEDGE);
             SendMessageW(arl_, EM_SETLIMITTEXT, 1024, 0);
             test_ = control(L"BUTTON", L"Test Session", WS_TABSTOP, id_test);
+            report_ = control(L"BUTTON", L"Send listening data to Deezer for recommendations", BS_AUTOCHECKBOX | WS_TABSTOP, id_listening_reports);
             status_ = control(L"STATIC", L"", SS_LEFT, 0);
             dark_.AddDialogWithControls(window());
-            refill(); layout(); return 0;
+            editing_ = true;
+            SetWindowTextW(arl_, wide_from_utf8(Sessions::get().selected().arl).c_str());
+            SendMessageW(report_, BM_SETCHECK, listening_reports_enabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+            editing_ = false;
+            set_busy(false); layout(); return 0;
         case WM_SIZE: layout(); return 0;
         case WM_COMMAND:
-            if (LOWORD(wp) == id_profiles && HIWORD(wp) == CBN_SELCHANGE) {
-                commit_editor(); index_ = static_cast<int>(SendMessageW(combo_, CB_GETCURSEL, 0, 0));
-                if (index_ >= 0) selected_key_ = profiles_.at(index_).key;
-                edit_profile(); changed(); return 0;
-            }
-            if ((LOWORD(wp) == id_name || LOWORD(wp) == id_arl) && HIWORD(wp) == EN_CHANGE && !editing_) {
+            if (LOWORD(wp) == id_arl && HIWORD(wp) == EN_CHANGE && !editing_) {
+                EnableWindow(test_, !busy_ && GetWindowTextLengthW(arl_) > 0);
                 changed(); return 0;
             }
-            if (LOWORD(wp) == id_add) {
-                commit_editor();
-                profiles_.push_back({new_profile_key(), u8"Deezer profile", {}});
-                selected_key_ = profiles_.back().key; refill(); changed(); return 0;
-            }
-            if (LOWORD(wp) == id_remove && index_ >= 0) {
-                profiles_.erase(profiles_.begin() + index_);
-                selected_key_ = profiles_.empty() ? "" : profiles_.front().key;
-                refill(); changed(); return 0;
-            }
             if (LOWORD(wp) == id_test) { test_session(); return 0; }
+            if (LOWORD(wp) == id_listening_reports && HIWORD(wp) == BN_CLICKED) { changed(); return 0; }
             break;
         case WM_DESTROY:
             life_->owner = nullptr; if (job_) job_->aborter.set(); break;
@@ -88,53 +78,22 @@ protected:
     }
 private:
     void changed() { changed_ = true; callback_->on_state_changed(); }
-    void commit_editor() {
-        if (index_ >= 0 && index_ < static_cast<int>(profiles_.size())) {
-            profiles_[index_].name = utf8_from_wide(text(name_));
-            auto arl = utf8_from_wide(text(arl_));
-            if (profiles_[index_].arl != arl) {
-                // A replacement credential may belong to a different account.
-                profiles_[index_].key = new_profile_key();
-                selected_key_ = profiles_[index_].key;
-                profiles_[index_].arl = std::move(arl);
-            }
-        }
-    }
-    void refill() {
-        editing_ = true;
-        SendMessageW(combo_, CB_RESETCONTENT, 0, 0); index_ = -1;
-        for (size_t i = 0; i < profiles_.size(); ++i) {
-            SendMessageW(combo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wide_from_utf8(profiles_[i].name).c_str()));
-            if (profiles_[i].key == selected_key_) index_ = static_cast<int>(i);
-        }
-        SendMessageW(combo_, CB_SETCURSEL, index_, 0);
-        editing_ = false; edit_profile();
-    }
-    void edit_profile() {
-        editing_ = true;
-        SetWindowTextW(name_, index_ < 0 ? L"" : wide_from_utf8(profiles_[index_].name).c_str());
-        SetWindowTextW(arl_, index_ < 0 ? L"" : wide_from_utf8(profiles_[index_].arl).c_str());
-        EnableWindow(name_, index_ >= 0); EnableWindow(arl_, index_ >= 0);
-        EnableWindow(remove_, index_ >= 0); EnableWindow(test_, index_ >= 0 && !busy_);
-        editing_ = false;
-    }
     void set_busy(bool value) {
         busy_ = value;
-        for (auto control : {combo_, add_, remove_, name_, arl_, test_})
-            EnableWindow(control, !value && (control == combo_ || control == add_ || index_ >= 0));
+        EnableWindow(arl_, !value);
+        EnableWindow(test_, !value && GetWindowTextLengthW(arl_) > 0);
         callback_->on_state_changed();
     }
     void test_session() {
-        if (index_ < 0 || busy_) return;
-        commit_editor();
-        auto profile = profiles_[index_];
+        auto arl = utf8_from_wide(text(arl_));
+        if (arl.empty() || busy_) return;
         job_ = std::make_shared<Job>();
         set_busy(true); SetWindowTextW(status_, L"Connecting to Deezer...");
         auto weak = std::weak_ptr<PreferenceLife>(life_); auto job = job_;
-        fb2k::splitTask([weak, job, profile] {
+        fb2k::splitTask([weak, job, arl = std::move(arl)] {
             json user; std::string failure;
             try {
-                JobAbort aborter(*job); DeezerApi api(aborter); api.set_arl(profile.arl);
+                JobAbort aborter(*job); DeezerApi api(aborter); api.set_arl(arl);
                 user = api.get_user();
                 aborter.check();
             } catch (const exception_aborted&) { return; }
@@ -153,30 +112,21 @@ private:
         });
     }
     void layout() {
-        if (!combo_) return;
+        if (!status_) return;
         RECT rc; GetClientRect(window(), &rc);
-        const int gap = scale(8), height = scale(24), width = rc.right - gap * 2, button = scale(68);
-        const int profile_label_width = scale(90);
-        move(profile_label_, gap, gap, profile_label_width, height);
-        move(combo_, gap + profile_label_width, gap, width - profile_label_width - button * 2 - gap * 2, scale(200));
-        move(add_, rc.right - gap * 2 - button * 2, gap, button, height);
-        move(remove_, rc.right - gap - button, gap, button, height);
-        move(name_label_, gap, gap * 2 + height, scale(48), height);
-        move(name_, gap + scale(52), gap * 2 + height, width - scale(52), height);
-        move(arl_label_, gap, gap * 3 + height * 2, scale(48), height);
-        move(arl_, gap + scale(52), gap * 3 + height * 2, width - scale(52), height);
-        move(test_, gap, gap * 4 + height * 3, std::min(width, scale(220)), height);
-        move(status_, gap, gap * 5 + height * 4, width, scale(60));
+        const int gap = scale(8), height = scale(24), width = rc.right - gap * 2;
+        move(arl_label_, gap, gap, scale(48), height);
+        move(arl_, gap + scale(52), gap, width - scale(52), height);
+        move(test_, gap, gap * 2 + height, scale(120), height);
+        move(report_, gap, gap * 3 + height * 2, width, height);
+        move(status_, gap, gap * 4 + height * 3, width, scale(60));
     }
     preferences_page_callback::ptr callback_;
     std::shared_ptr<PreferenceLife> life_ = std::make_shared<PreferenceLife>();
     std::shared_ptr<Job> job_;
-    std::vector<Profile> profiles_;
     fb2k::CCoreDarkModeHooks dark_;
-    std::string selected_key_;
-    int index_ = -1;
     bool editing_ = false, changed_ = false, busy_ = false;
-    HWND profile_label_{}, combo_{}, add_{}, remove_{}, name_label_{}, name_{}, arl_label_{}, arl_{}, test_{}, status_{};
+    HWND arl_label_{}, arl_{}, test_{}, report_{}, status_{};
 };
 
 class AccountPage : public preferences_page_v3 {

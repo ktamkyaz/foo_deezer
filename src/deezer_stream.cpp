@@ -7,87 +7,71 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <cwchar>
 
 namespace foodeez {
 namespace {
 
-// Buffer the track in memory so the FLAC decoder can seek without CDN round trips.
-std::vector<uint8_t> download_media(const char* url, abort_callback& aborter) {
-    aborter.check();
-    const auto wide_url = wide_from_utf8(narrow_to_utf8(url));
-    URL_COMPONENTSW parts{};
-    parts.dwStructSize = sizeof(parts);
-    parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = 1;
-    if (!WinHttpCrackUrl(wide_url.c_str(), static_cast<DWORD>(wide_url.size()), 0, &parts) ||
-        parts.nScheme != INTERNET_SCHEME_HTTPS || parts.nPort != INTERNET_DEFAULT_HTTPS_PORT ||
-        !parts.dwHostNameLength)
-        throw exception_io_data("Invalid Deezer HTTPS media URL");
-    const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
-    std::wstring path = parts.dwUrlPathLength ? std::wstring(parts.lpszUrlPath, parts.dwUrlPathLength) : L"/";
-    if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-
-    using Handle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
-    Handle session(WinHttpOpen(L"Foodeez", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0), WinHttpCloseHandle);
-    if (!session) throw exception_io_data("Cannot initialize Deezer media connection");
-    Handle connection(WinHttpConnect(session.get(), host.c_str(), parts.nPort, 0), WinHttpCloseHandle);
-    if (!connection) throw exception_io_data("Cannot connect to Deezer media host");
-    Handle request(WinHttpOpenRequest(connection.get(), L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE), WinHttpCloseHandle);
-    if (!request) throw exception_io_data("Cannot create Deezer media request");
-    WinHttpSetTimeouts(request.get(), 8000, 8000, 8000, 8000);
-    if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
-        aborter.check();
-        throw exception_io_data("Deezer media request failed");
-    }
-    aborter.check();
-    if (!WinHttpReceiveResponse(request.get(), nullptr)) {
-        aborter.check();
-        throw exception_io_data("Deezer media host did not respond");
-    }
-    DWORD status = 0, size = sizeof(status);
-    if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX))
-        throw exception_io_data("Invalid Deezer media HTTP response");
-    if (status != 200)
-        throw exception_io_data(("Deezer media host returned HTTP " + std::to_string(status)).c_str());
-
-    constexpr size_t max_size = 256u * 1024 * 1024;
-    std::vector<uint8_t> data;
-    std::array<uint8_t, 64 * 1024> buffer;
-    for (;;) {
-        aborter.check();
-        DWORD read = 0;
-        if (!WinHttpReadData(request.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &read)) {
-            aborter.check();
-            throw exception_io_data("Cannot read Deezer media response");
-        }
-        if (!read) break;
-        if (read > max_size - data.size()) throw exception_io_data("Deezer media exceeds the size limit");
-        data.insert(data.end(), buffer.data(), buffer.data() + read);
-    }
-    aborter.check();
-    return data;
-}
+using Handle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+constexpr t_filesize max_media_size = 256u * 1024 * 1024;
+constexpr t_filesize window_size = 256u * 1024;
 
 class MediaFile : public file_v2 {
 public:
-    explicit MediaFile(std::vector<uint8_t> data) : data_(std::move(data)) {}
+    MediaFile(const char* url, abort_callback& aborter) {
+        aborter.check();
+        const auto wide_url = wide_from_utf8(narrow_to_utf8(url));
+        URL_COMPONENTSW parts{};
+        parts.dwStructSize = sizeof(parts);
+        parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = 1;
+        if (!WinHttpCrackUrl(wide_url.c_str(), static_cast<DWORD>(wide_url.size()), 0, &parts) ||
+            parts.nScheme != INTERNET_SCHEME_HTTPS || parts.nPort != INTERNET_DEFAULT_HTTPS_PORT ||
+            !parts.dwHostNameLength)
+            throw exception_io_data("Invalid Deezer HTTPS media URL");
+        const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+        if (parts.dwUrlPathLength) path_.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
+        if (parts.dwExtraInfoLength) path_.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+
+        session_.reset(WinHttpOpen(L"Foodeez", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
+        if (!session_) throw exception_io_data("Cannot initialize Deezer media connection");
+        connection_.reset(WinHttpConnect(session_.get(), host.c_str(), parts.nPort, 0));
+        if (!connection_) throw exception_io_data("Cannot connect to Deezer media host");
+        load_window(0, aborter);
+    }
     t_size read(void* buffer, t_size bytes, abort_callback& aborter) override {
         aborter.check();
-        const auto count = std::min(bytes, data_.size() - position_);
-        if (count) std::memcpy(buffer, data_.data() + position_, count);
-        position_ += count;
-        return count;
+        auto* out = static_cast<uint8_t*>(buffer);
+        size_t done = 0;
+        while (done < bytes && (size_ == filesize_invalid || position_ < size_)) {
+            if (sequential_) {
+                if (position_ >= first_.size()) read_sequential(aborter);
+                if (position_ >= first_.size()) break;
+            } else if (position_ >= first_.size() &&
+                (position_ < window_start_ || position_ - window_start_ >= window_.size())) {
+                load_window(position_ / window_size * window_size, aborter);
+            }
+            const bool first = position_ < first_.size();
+            const auto& data = first ? first_ : window_;
+            const auto offset = static_cast<size_t>(position_ - (first ? 0 : window_start_));
+            const auto count = std::min(bytes - done, data.size() - offset);
+            std::memcpy(out + done, data.data() + offset, count);
+            position_ += count;
+            done += count;
+        }
+        return done;
     }
     void write(const void*, t_size, abort_callback&) override { throw exception_io_denied(); }
     void resize(t_filesize, abort_callback&) override { throw exception_io_denied(); }
-    t_filesize get_size(abort_callback& aborter) override { aborter.check(); return data_.size(); }
+    t_filesize get_size(abort_callback& aborter) override { aborter.check(); return size_; }
     t_filesize get_position(abort_callback& aborter) override { aborter.check(); return position_; }
     void seek(t_filesize position, abort_callback& aborter) override {
         aborter.check();
-        if (position > data_.size()) throw exception_io_seek_out_of_range();
-        position_ = static_cast<size_t>(position);
+        if ((size_ != filesize_invalid && position > size_) || position > max_media_size)
+            throw exception_io_seek_out_of_range();
+        while (sequential_ && position > first_.size() && sequential_request_) read_sequential(aborter);
+        if (sequential_ && position > first_.size()) throw exception_io_seek_out_of_range();
+        position_ = position;
     }
     bool can_seek() override { return true; }
     bool get_content_type(pfc::string_base& out) override { out = "audio/flac"; return true; }
@@ -103,14 +87,95 @@ public:
     }
 
 private:
-    std::vector<uint8_t> data_;
-    size_t position_ = 0;
+    static DWORD receive(HINTERNET request, uint8_t* out, DWORD size, abort_callback& aborter) {
+        aborter.check();
+        DWORD got = 0;
+        if (!WinHttpReadData(request, out, size, &got)) {
+            aborter.check();
+            throw exception_io_data("Cannot read Deezer media response");
+        }
+        aborter.check();
+        return got;
+    }
+    void read_sequential(abort_callback& aborter) {
+        if (!sequential_request_) return;
+        std::array<uint8_t, 64 * 1024> buffer;
+        auto read = receive(sequential_request_.get(), buffer.data(), static_cast<DWORD>(buffer.size()), aborter);
+        if (!read) {
+            if (size_ != filesize_invalid && first_.size() != size_) throw exception_io_data("Truncated Deezer media response");
+            size_ = first_.size();
+            sequential_request_.reset();
+            return;
+        }
+        const auto limit = size_ == filesize_invalid ? max_media_size : size_;
+        if (first_.size() + read > limit) throw exception_io_data("Deezer media exceeds its size limit");
+        first_.insert(first_.end(), buffer.data(), buffer.data() + read);
+    }
+    void load_window(t_filesize start, abort_callback& aborter) {
+        aborter.check();
+        const auto length = start == 0 ? window_size : 4 * window_size;
+        const auto end = std::min(start + length, size_) - 1;
+        const auto range = L"Range: bytes=" + std::to_wstring(start) + L"-" + std::to_wstring(end);
+        Handle request(WinHttpOpenRequest(connection_.get(), L"GET", path_.c_str(), nullptr, WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE), WinHttpCloseHandle);
+        if (!request) throw exception_io_data("Cannot create Deezer media request");
+        WinHttpSetTimeouts(request.get(), 8000, 8000, 8000, 8000);
+        if (!WinHttpSendRequest(request.get(), range.c_str(), static_cast<DWORD>(range.size()),
+            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request.get(), nullptr)) {
+            aborter.check();
+            throw exception_io_data("Deezer media request failed");
+        }
+        aborter.check();
+        DWORD status = 0, bytes = sizeof(status);
+        if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &status, &bytes, WINHTTP_NO_HEADER_INDEX))
+            throw exception_io_data("Invalid Deezer media HTTP response");
+        if (status == 200 && start == 0 && size_ == filesize_invalid) {
+            DWORD length = 0; bytes = sizeof(length);
+            if (WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &length, &bytes, WINHTTP_NO_HEADER_INDEX)) {
+                if (length > max_media_size) throw exception_io_data("Deezer media exceeds its size limit");
+                size_ = length;
+            }
+            sequential_ = true;
+            sequential_request_ = std::move(request);
+            return;
+        }
+        if (status != 206)
+            throw exception_io_data(("Deezer media host returned HTTP " + std::to_string(status)).c_str());
+        wchar_t header[128]{};
+        bytes = sizeof(header);
+        unsigned long long from = 0, to = 0, total = 0;
+        wchar_t trailing = 0;
+        if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX,
+            header, &bytes, WINHTTP_NO_HEADER_INDEX) ||
+            std::swscanf(header, L"bytes %llu-%llu/%llu%c", &from, &to, &total, &trailing) != 3 ||
+            total == 0 || total > max_media_size || (size_ != filesize_invalid && total != size_) ||
+            from != start || from >= total || to != std::min<t_filesize>(end, total - 1))
+            throw exception_io_data("Invalid Deezer media Content-Range");
+        std::vector<uint8_t> data(static_cast<size_t>(to - from + 1));
+        for (size_t offset = 0; offset < data.size();) {
+            auto got = receive(request.get(), data.data() + offset, static_cast<DWORD>(data.size() - offset), aborter);
+            if (!got) throw exception_io_data("Truncated Deezer media range");
+            offset += got;
+        }
+        size_ = total;
+        if (!start) first_ = std::move(data);
+        else { window_ = std::move(data); window_start_ = start; }
+    }
+
+    Handle session_{nullptr, WinHttpCloseHandle}, connection_{nullptr, WinHttpCloseHandle},
+        sequential_request_{nullptr, WinHttpCloseHandle};
+    std::wstring path_ = L"/";
+    std::vector<uint8_t> first_, window_;
+    t_filesize position_ = 0, window_start_ = 0, size_ = filesize_invalid;
+    bool sequential_ = false;
 };
 
 } // namespace
 
 file::ptr open_deezer_flac(const PlaybackStream& stream, abort_callback& aborter) {
-    file::ptr media = new service_impl_t<MediaFile>(download_media(stream.media_url, aborter));
+    file::ptr media = new service_impl_t<MediaFile>(stream.media_url, aborter);
     if (stream.encrypted) {
         media = new service_impl_t<DeezerStripeFile>(std::move(media), crypto::deezer_blowfish_key(stream.track_id));
     }

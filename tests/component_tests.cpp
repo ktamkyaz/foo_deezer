@@ -6,6 +6,7 @@
 #include "deezer_stream.h"
 #include <SDK/component.h>
 #include <SDK/file.h>
+#include <wincrypt.h>
 #include <fstream>
 #include <cstdlib>
 #include <iostream>
@@ -285,20 +286,42 @@ void storage_tests(const std::filesystem::path& directory) {
         require(reopened.view("profile-a", "favorites")->size() == 2, "Collection cache did not persist");
     }
     auto& sessions = Sessions::get();
-    sessions.initialize(directory);
     const std::u8string token(192, u8'a');
-    auto key = new_profile_key();
-    sessions.save({{key, u8"Test profile", token}}, key);
+    const auto key = new_profile_key();
+    const auto legacy = json{{"selected", key}, {"profiles", json::array({
+        {{"key", "old-account"}, {"arl", std::string(192, 'b')}}, {{"key", key}, {"arl", bytes(token)}}})}}.dump();
+    DATA_BLOB input{static_cast<DWORD>(legacy.size()), reinterpret_cast<BYTE*>(const_cast<char*>(legacy.data()))}, output{};
+    require(CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output) != FALSE,
+        "Could not create a synthetic legacy session fixture");
+    {
+        std::unique_ptr<void, decltype(&LocalFree)> encrypted_fixture(output.pbData, LocalFree);
+        std::ofstream fixture(directory / L"sessions.dpapi", std::ios::binary);
+        fixture.write(reinterpret_cast<const char*>(output.pbData), output.cbData);
+        require(!!fixture, "Could not write a synthetic legacy session fixture");
+    }
+    sessions.initialize(directory);
+    require(sessions.selected().arl == token && sessions.selected().key == key, "Migration did not retain the selected ARL");
     std::ifstream stream(directory / L"sessions.dpapi", std::ios::binary);
     std::string encrypted((std::istreambuf_iterator<char>(stream)), {});
     stream.close();
     require(encrypted.find(bytes(token)) == std::string::npos, "ARL persisted in plaintext");
+    DATA_BLOB saved{static_cast<DWORD>(encrypted.size()), reinterpret_cast<BYTE*>(encrypted.data())};
+    require(CryptUnprotectData(&saved, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output) != FALSE,
+        "Migrated storage was not DPAPI-protected");
+    {
+        std::unique_ptr<void, decltype(&LocalFree)> decrypted_fixture(output.pbData, LocalFree);
+        const auto stored = json::parse(output.pbData, output.pbData + output.cbData);
+        require(stored.size() == 2 && stored.at("arl") == bytes(token) && !stored.contains("profiles"),
+            "Migration retained more than one account");
+    }
     sessions.initialize(directory);
     require(sessions.selected().arl == token && sessions.selected().key == key, "DPAPI session round trip failed");
-    rejects([&] { sessions.save({{key, u8"Bad profile", u8"secret\r\nCookie: injected"}}, key); }, "Invalid ARL was accepted");
+    rejects([&] { sessions.save(u8"secret\r\nCookie: injected"); }, "Invalid ARL was accepted");
     require(sessions.selected().arl == token, "Rejected save changed the active session");
-    sessions.save({}, "");
-    require(sessions.selected().arl.empty() && sessions.profiles().empty(), "Session removal failed");
+    sessions.save(std::u8string(192, u8'b'));
+    require(sessions.selected().key != key, "Replacing the ARL reused account-scoped data");
+    sessions.save({});
+    require(sessions.selected().arl.empty() && sessions.selected().key.empty(), "Session removal failed");
 }
 
 void tree_view_tests() {
@@ -346,6 +369,73 @@ void api_tests() {
     require(sorted.size() == 4 && sorted[0].id == 14 && sorted[1].id == 13 && sorted[2].id == 12 && sorted[3].id == 15,
         "Favorites were not fully fetched and sorted by most recently added");
     require(all.bodies[2].at("start") == 3 && all.bodies[3].at("start") == 5, "Favorites paging did not advance by the raw row count");
+    FixtureApi catalog;
+    for (const auto type : {DeezerApi::SearchType::Artist, DeezerApi::SearchType::Playlist, DeezerApi::SearchType::Album}) {
+        catalog.responses.push_back({{"data", json::array({{{"id", 15}}})}});
+        require(catalog.search_catalog(type, u8"A & B", 25, 3).size() == 1, "Catalog search lost results");
+    }
+    catalog.responses.push_back({{"data", json::array()}});
+    catalog.artist_releases(15, 25, 3);
+    require(catalog.paths[0] == L"/search/artist?q=A%20%26%20B&limit=25&index=3" &&
+        catalog.paths[1].starts_with(L"/search/playlist?") && catalog.paths[2].starts_with(L"/search/album?") &&
+        catalog.paths[3] == L"/artist/15/albums?limit=25&index=3", "Search and discography endpoints were incorrect");
+    FixtureApi mutations;
+    mutations.set_arl(u8"fixture");
+    mutations.responses = {session(), {{"results", true}}, {{"results", true}}, {{"results", false}},
+        {{"results", true}}, {{"results", false}}};
+    mutations.save_favorites({12, 14});
+    mutations.add_playlist_tracks(789, {15});
+    require(mutations.paths[1].find(L"method=playlist.addSongs") != std::wstring::npos &&
+        mutations.bodies[1].at("playlist_id") == "456" && mutations.bodies[1].at("offset") == -1 &&
+        mutations.bodies[1].at("songs") == json::array({json::array({12, 0}), json::array({14, 0})}) &&
+        mutations.bodies[2].at("playlist_id") == "789", "Deezer write payload was incorrect");
+    rejects([&] { mutations.add_playlist_tracks(789, {16}); }, "Rejected Deezer write was reported as successful");
+    mutations.remove_favorites({12, 14});
+    require(mutations.paths[4].find(L"method=playlist.deleteSongs") != std::wstring::npos &&
+        mutations.bodies[4].at("playlist_id") == "456" && !mutations.bodies[4].contains("offset") &&
+        mutations.bodies[4].at("songs") == json::array({json::array({12, 0}), json::array({14, 0})}),
+        "Favorites removal request was incorrect");
+    rejects([&] { mutations.remove_favorites({12}); }, "Rejected favorites removal was reported as successful");
+    using LibraryItem = DeezerApi::LibraryItem;
+    struct LibraryAction { LibraryItem type; bool saved; const wchar_t* method; const char* field; };
+    const LibraryAction library_actions[] = {
+        {LibraryItem::Artist, true, L"artist.addFavorite", "ART_ID"},
+        {LibraryItem::Artist, false, L"artist.deleteFavorite", "ART_ID"},
+        {LibraryItem::Album, true, L"album.addFavorite", "ALB_ID"},
+        {LibraryItem::Album, false, L"album.deleteFavorite", "ALB_ID"},
+        {LibraryItem::Playlist, true, L"playlist.addFavorite", "PARENT_PLAYLIST_ID"},
+        {LibraryItem::Playlist, false, L"playlist.deleteFavorite", "PLAYLIST_ID"},
+    };
+    for (const auto& action : library_actions) {
+        mutations.responses.push_back({{"results", true}});
+        mutations.set_library_item(action.type, 42, action.saved);
+        require(mutations.paths.back().find(std::wstring(L"method=") + action.method + L"&") != std::wstring::npos &&
+            mutations.bodies.back() == json{{action.field, "42"}}, "Library write request was incorrect");
+    }
+    mutations.responses.push_back({{"results", false}});
+    rejects([&] { mutations.set_library_item(LibraryItem::Album, 42, true); }, "Rejected library write was reported as successful");
+    const auto mutation_count = mutations.paths.size();
+    rejects([&] { mutations.set_library_item(LibraryItem::Playlist, 0, false); }, "Invalid library ID was accepted");
+    require(mutations.paths.size() == mutation_count, "Invalid library ID made a gateway request");
+    FixtureApi radio;
+    radio.set_arl(u8"fixture");
+    radio.responses = {session(), {{"results", {{"data", json::array({{{"SNG_ID", "42"}}})}}}},
+        {{"results", {{"data", {{"0", {{"SNG_ID", "43"}}}}}}}}, {{"results", json::object()}}};
+    const auto mix = radio.mix(42, 40);
+    const auto refill = radio.mix(42, 50, false);
+    require(mix.size() == 1 && mix[0].id == 42 && refill.size() == 1 && refill[0].id == 43,
+        "Mix responses did not produce playable track IDs");
+    require(radio.paths[1].find(L"method=song.getSearchTrackMix&") != std::wstring::npos &&
+        radio.bodies[1] == json{{"sng_id", "42"}, {"nb", 40}, {"start_with_input_track", "true"}} &&
+        radio.bodies[2].at("start_with_input_track") == "false", "Mix seed/refill requests were incorrect");
+    radio.report_listen(42, 0, 1700000000, false, false);
+    require(radio.paths.size() == 3, "A track without listening time was reported");
+    radio.report_listen(42, 15, 1700000000, true, true);
+    const auto& listen = radio.bodies.back().at("params");
+    require(radio.paths.back().find(L"method=log.listen&") != std::wstring::npos &&
+        listen.at("media") == json{{"id", "42"}, {"type", "song"}, {"format", "FLAC"}} &&
+        listen.at("lt") == 15 && listen.at("ts_listen") == 1700000000 && listen.at("type") == 1 &&
+        listen.at("stat").at("next") == true, "Listening report payload was incorrect");
     api.set_arl(std::u8string(192, u8'b')); api.responses = {session()};
     api.get_user();
     require(api.paths.back().find(L"deezer.getUserData") != std::wstring::npos, "Profile switch reused another account session");
@@ -481,6 +571,14 @@ int wmain(int argc, wchar_t** argv) {
             const auto cover = artwork->query(album_art_ids::cover_front, fb2k::noAbort);
             require(cover->get_size() > 4, "Live Deezer extractor returned no cover image");
             std::cout << "PASS: Deezer artwork extractor downloaded a live cover\n";
+            using SearchType = foodeez::DeezerApi::SearchType;
+            auto artists = api.search_catalog(SearchType::Artist, u8"Daft Punk", 2, 0);
+            require(!artists.empty() && foodeez::json_int(artists.front(), "id") > 0, "Live artist search returned no usable artists");
+            const auto artist = foodeez::json_int(artists.front(), "id");
+            require(!api.artist_top_tracks(artist, 2).empty() && !api.artist_releases(artist, 2, 0).empty(),
+                "Live artist did not return tracks and releases");
+            require(!api.search_catalog(SearchType::Album, u8"Daft Punk", 2, 0).empty() &&
+                !api.search_catalog(SearchType::Playlist, u8"Daft Punk", 2, 0).empty(), "Live album or playlist search returned no results");
         }
         const bool liveAccount = argc == 3 && std::wstring_view(argv[2]) == L"--live-account" ||
             argc == 4 && std::wstring_view(argv[3]) == L"--live-account";
@@ -545,6 +643,20 @@ int wmain(int argc, wchar_t** argv) {
             const uint64_t samples = bits(108, 36);
             require(rate >= 8000 && rate <= 192000 && channels >= 1 && channels <= 8 && depth >= 4 && depth <= 32 &&
                     samples > 0, "Live playback FLAC STREAMINFO is not a decodable audio stream");
+            const auto media_size = media->get_size(fb2k::noAbort);
+            require(media_size != filesize_invalid && media_size > 2 * 1024 * 1024, "Live playback returned no usable length");
+            std::vector<uint8_t> prefix(300 * 1024);
+            media->reopen(fb2k::noAbort);
+            media->read_object(prefix.data(), prefix.size(), fb2k::noAbort);
+            std::array<uint8_t, 4096> crossing{};
+            constexpr t_filesize boundary = 256 * 1024 - 104;
+            media->seek(media_size - 31, fb2k::noAbort);
+            require(media->read(crossing.data(), crossing.size(), fb2k::noAbort) == 31 &&
+                media->read(crossing.data(), 1, fb2k::noAbort) == 0, "Live playback did not seek or stop at EOF");
+            media->seek(boundary, fb2k::noAbort);
+            media->read_object(crossing.data(), crossing.size(), fb2k::noAbort);
+            require(std::equal(crossing.begin(), crossing.end(), prefix.begin() + boundary),
+                "Live playback changed bytes across a chunk boundary after seeking");
             std::cout << "PASS: track 350010351 resolved and decrypted to FLAC (" <<
                 (stream.encrypted ? "encrypted/decrypted" : "clear") << ", " << rate << " Hz, " <<
                 channels << " ch, " << depth << " bit, " << samples << " samples)\n";

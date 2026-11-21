@@ -18,15 +18,14 @@ class Sessions {
 public:
     static Sessions& get();
     void initialize(const std::filesystem::path& directory);
-    std::vector<Profile> profiles() const;
     Profile selected() const;
-    void save(std::vector<Profile> profiles, std::string selected);
+    void save(std::u8string arl);
     uint64_t revision() const;
 private:
+    void persist(const Profile& profile);
     mutable std::mutex mutex_;
     std::filesystem::path path_;
-    std::vector<Profile> profiles_;
-    std::string selected_;
+    Profile session_;
     uint64_t revision_ = 0;
 };
 

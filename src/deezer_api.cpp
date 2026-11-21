@@ -78,20 +78,21 @@ TrackList DeezerApi::playlist_tracks(int64_t playlist_id, int32_t limit, int32_t
 }
 
 TrackList DeezerApi::album_tracks(int64_t album_id, int32_t limit, int32_t offset) {
-    const auto key = "album/" + std::to_string(album_id);
-    auto metadata = offset ? Cache::get().get_json(key) : std::optional<json>{};
-    if (!metadata) {
-        metadata = parse_public(public_get(u8"album/" + utf8_from_int64(album_id)));
-        Cache::get().put_json(key, *metadata);
-    }
+    auto metadata = album_details(album_id);
     std::u8string path = u8"album/" + utf8_from_int64(album_id) + u8"/tracks?limit=" + utf8_from_int32(limit) + u8"&index=" + utf8_from_int32(offset);
     auto payload = parse_public(public_get(path));
-    if (payload.contains("data") && payload.at("data").is_array()) {
-        json album = *metadata;
-        album.erase("tracks");
-        for (auto& track : payload.at("data")) track["album"] = album;
-    }
+    if (payload.contains("data") && payload.at("data").is_array())
+        for (auto& track : payload.at("data")) track["album"] = metadata;
     return tracks_from_payload(payload);
+}
+
+json DeezerApi::album_details(int64_t album_id) {
+    const auto key = "album/" + std::to_string(album_id);
+    if (auto metadata = Cache::get().get_json(key)) { metadata->erase("tracks"); return *metadata; }
+    auto metadata = parse_public(public_get(u8"album/" + utf8_from_int64(album_id)));
+    metadata.erase("tracks");
+    Cache::get().put_json(key, metadata);
+    return metadata;
 }
 
 TrackList DeezerApi::artist_top_tracks(int64_t artist_id, int32_t limit) {
@@ -100,8 +101,77 @@ TrackList DeezerApi::artist_top_tracks(int64_t artist_id, int32_t limit) {
 }
 
 TrackList DeezerApi::search_tracks(const std::u8string& query, int32_t limit, int32_t offset) {
-    std::u8string path = u8"search/track?q=" + url_encode(query) + u8"&limit=" + utf8_from_int32(limit) + u8"&index=" + utf8_from_int32(offset);
-    return tracks_from_payload(parse_public(public_get(path)));
+    return tracks_from_payload(search_catalog(SearchType::Track, query, limit, offset));
+}
+
+std::vector<json> DeezerApi::search_catalog(SearchType type, const std::u8string& query, int32_t limit, int32_t offset) {
+    const auto* resource = type == SearchType::Artist ? u8"artist" : type == SearchType::Playlist ? u8"playlist" :
+        type == SearchType::Album ? u8"album" : u8"track";
+    const auto path = std::u8string(u8"search/") + resource + u8"?q=" + url_encode(query) +
+        u8"&limit=" + utf8_from_int32(limit) + u8"&index=" + utf8_from_int32(offset);
+    const auto payload = parse_public(public_get(path));
+    const auto* rows = track_rows(payload);
+    if (!rows) throw exception_io_data("Invalid Deezer search response");
+    return rows->get<std::vector<json>>();
+}
+
+std::vector<json> DeezerApi::artist_releases(int64_t id, int32_t limit, int32_t offset) {
+    const auto payload = parse_public(public_get(u8"artist/" + utf8_from_int64(id) + u8"/albums?limit=" +
+        utf8_from_int32(limit) + u8"&index=" + utf8_from_int32(offset)));
+    const auto* rows = track_rows(payload);
+    if (!rows) throw exception_io_data("Invalid Deezer artist releases response");
+    return rows->get<std::vector<json>>();
+}
+
+void DeezerApi::add_playlist_tracks(int64_t id, const std::vector<int64_t>& tracks) {
+    update_playlist_tracks(id, tracks, false);
+}
+
+void DeezerApi::update_playlist_tracks(int64_t id, const std::vector<int64_t>& tracks, bool remove) {
+    if (id <= 0 || tracks.empty()) throw exception_io_data("No Deezer playlist or tracks selected");
+    auto songs = json::array();
+    for (const auto track : tracks) {
+        if (track <= 0) throw exception_io_data("Invalid Deezer track ID");
+        songs.push_back(json::array({track, 0}));
+    }
+    json payload{{"playlist_id", std::to_string(id)}, {"songs", songs}};
+    if (!remove) {
+        payload["offset"] = -1;
+        payload["ctxt"] = {{"id", nullptr}, {"t", nullptr}};
+    }
+    const auto result = gateway(remove ? u8"playlist.deleteSongs" : u8"playlist.addSongs", payload);
+    if (result.is_null() || result == false) throw exception_io_data("Deezer did not confirm the playlist update");
+}
+
+void DeezerApi::save_favorites(const std::vector<int64_t>& tracks) {
+    add_playlist_tracks(json_int(get_user(), "LOVEDTRACKS_ID"), tracks);
+}
+
+void DeezerApi::remove_favorites(const std::vector<int64_t>& tracks) {
+    update_playlist_tracks(json_int(get_user(), "LOVEDTRACKS_ID"), tracks, true);
+}
+
+void DeezerApi::set_library_item(LibraryItem type, int64_t id, bool saved) {
+    if (id <= 0) throw exception_io_data("Invalid Deezer library item ID");
+    const char8_t* method;
+    const char* field;
+    switch (type) {
+    case LibraryItem::Artist:
+        method = saved ? u8"artist.addFavorite" : u8"artist.deleteFavorite";
+        field = "ART_ID";
+        break;
+    case LibraryItem::Album:
+        method = saved ? u8"album.addFavorite" : u8"album.deleteFavorite";
+        field = "ALB_ID";
+        break;
+    case LibraryItem::Playlist:
+        method = saved ? u8"playlist.addFavorite" : u8"playlist.deleteFavorite";
+        field = saved ? "PARENT_PLAYLIST_ID" : "PLAYLIST_ID";
+        break;
+    default: throw exception_io_data("Unsupported Deezer library item");
+    }
+    if (gateway(method, {{field, std::to_string(id)}}) == false)
+        throw exception_io_data("Deezer rejected the library update");
 }
 
 std::vector<json> DeezerApi::favorite_playlists(int32_t limit, int32_t offset) {
@@ -140,8 +210,25 @@ TrackList DeezerApi::flow(int32_t limit) {
     return tracks_from_payload(payload);
 }
 
-TrackList DeezerApi::mix(int64_t mix_id, int32_t limit) {
-    return tracks_from_payload(gateway(u8"song.getMix", {{"sng_id", mix_id}, {"nb", limit}, {"start_with_input_track", true}}));
+TrackList DeezerApi::mix(int64_t mix_id, int32_t limit, bool include_seed) {
+    const auto results = gateway(u8"song.getSearchTrackMix", {{"sng_id", std::to_string(mix_id)},
+        {"nb", limit}, {"start_with_input_track", include_seed ? "true" : "false"}});
+    if (results.contains("data") && results.at("data").is_object()) {
+        auto rows = json::array();
+        for (const auto& track : results.at("data")) rows.push_back(track);
+        return tracks_from_payload(rows);
+    }
+    return tracks_from_payload(results);
+}
+
+void DeezerApi::report_listen(int64_t track_id, int64_t seconds, int64_t started, bool in_mix, bool skipped) {
+    if (track_id <= 0 || seconds <= 0 || started <= 0) return;
+    gateway(u8"log.listen", {{"params", {
+        {"media", {{"id", std::to_string(track_id)}, {"type", "song"}, {"format", "FLAC"}}},
+        {"type", in_mix ? 1 : 0}, {"stat", {{"seek", 0}, {"pause", 0}, {"sync", 0}, {"next", skipped}}},
+        {"lt", seconds}, {"timestamp", started}, {"ts_listen", started}, {"stream_id", new_profile_key()},
+        {"dev", {{"v", "Foodeez"}, {"t", 0}}}, {"ls", json::array()}, {"payload", json::object()}, {"is_shuffle", false}
+    }}});
 }
 
 Track DeezerApi::track(int64_t id) {

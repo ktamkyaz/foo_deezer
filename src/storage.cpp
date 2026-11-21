@@ -46,42 +46,53 @@ void Sessions::initialize(const std::filesystem::path& directory) {
     std::lock_guard lock(mutex_);
     std::filesystem::create_directories(directory);
     path_ = directory / L"sessions.dpapi";
+    session_ = {};
     if (!std::filesystem::exists(path_)) return;
     if (std::filesystem::file_size(path_) > 1024 * 1024) throw exception_io_data("Invalid session storage size");
     std::ifstream stream(path_, std::ios::binary);
     if (!stream) throw exception_io_data("Cannot read saved Deezer sessions");
     std::vector<uint8_t> encrypted((std::istreambuf_iterator<char>(stream)), {});
+    stream.close();
     DATA_BLOB in{static_cast<DWORD>(encrypted.size()), encrypted.data()}, out{};
     if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
         throw exception_io_data("Saved Deezer sessions cannot be decrypted for this Windows user");
     std::unique_ptr<void, decltype(&LocalFree)> release(out.pbData, LocalFree);
     struct Wipe { DATA_BLOB& data; ~Wipe() { SecureZeroMemory(data.pbData, data.cbData); } } wipe{out};
     auto document = json::parse(out.pbData, out.pbData + out.cbData);
-    profiles_.clear();
-    for (const auto& item : document.at("profiles")) {
-        profiles_.push_back({item.at("key").get<std::string>(), json_text(item, "name"), json_text(item, "arl")});
+    if (document.contains("arl")) {
+        session_ = {document.value("key", ""), {}, json_text(document, "arl")};
+    } else if (document.contains("profiles")) {
+        const auto selected = document.value("selected", "");
+        for (const auto& item : document.at("profiles")) {
+            if (item.value("key", "") == selected) {
+                session_ = {selected, {}, json_text(item, "arl")};
+                break;
+            }
+        }
     }
-    selected_ = document.value("selected", "");
+    // Rewrite legacy storage so only the selected credential remains on disk.
+    if (document.contains("profiles")) persist(session_);
     ++revision_;
 }
 
-std::vector<Profile> Sessions::profiles() const { std::lock_guard lock(mutex_); return profiles_; }
 Profile Sessions::selected() const {
     std::lock_guard lock(mutex_);
-    for (const auto& profile : profiles_) if (profile.key == selected_) return profile;
-    return {};
+    return session_;
 }
 uint64_t Sessions::revision() const { std::lock_guard lock(mutex_); return revision_; }
 
-void Sessions::save(std::vector<Profile> profiles, std::string selected) {
+void Sessions::save(std::u8string arl) {
     std::lock_guard lock(mutex_);
-    json document{{"selected", selected}, {"profiles", json::array()}};
-    for (const auto& profile : profiles) {
-        if (profile.arl.size() < 16 || profile.arl.size() > 1024 ||
-            profile.arl.find_first_not_of(u8"0123456789abcdefABCDEF") != std::u8string::npos)
-            throw exception_io_data("ARL must contain the hexadecimal session value");
-        document["profiles"].push_back({{"key", profile.key}, {"name", bytes(profile.name)}, {"arl", bytes(profile.arl)}});
-    }
+    if (!arl.empty() && (arl.size() < 16 || arl.size() > 1024 ||
+        arl.find_first_not_of(u8"0123456789abcdefABCDEF") != std::u8string::npos))
+        throw exception_io_data("ARL must contain the hexadecimal session value");
+    Profile next{arl.empty() ? "" : arl == session_.arl ? session_.key : new_profile_key(), {}, std::move(arl)};
+    persist(next);
+    session_ = std::move(next); ++revision_;
+}
+
+void Sessions::persist(const Profile& profile) {
+    json document{{"key", profile.key}, {"arl", bytes(profile.arl)}};
     auto data = protect(document.dump());
     auto temporary = path_; temporary += L".tmp";
     HANDLE handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -94,7 +105,6 @@ void Sessions::save(std::vector<Profile> profiles, std::string selected) {
         DeleteFileW(temporary.c_str());
         throw exception_io_data("Cannot commit Deezer sessions");
     }
-    profiles_ = std::move(profiles); selected_ = std::move(selected); ++revision_;
 }
 
 std::string new_profile_key() {

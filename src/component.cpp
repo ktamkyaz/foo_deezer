@@ -1,6 +1,7 @@
 #include <SDK/foobar2000.h>
 #include <SDK/componentversion.h>
 #include "storage.h"
+#include "native_services.h"
 
 DECLARE_COMPONENT_VERSION("Deezer", "0.2.1", "Native Deezer Library and Search for foobar2000.");
 VALIDATE_COMPONENT_FILENAME("foo_deezer.dll");
@@ -15,6 +16,7 @@ public:
             auto directory = std::filesystem::path(wide_from_utf8(narrow_to_utf8(native))) / L"foodeez";
             Cache::initialize(directory);
             Sessions::get().initialize(directory);
+            sync_deezer_favorites();
         } catch (...) {
             console::print("Foodeez: could not initialize profile storage. Check profile directory permissions and saved sessions.");
         }

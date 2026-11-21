@@ -1,3 +1,4 @@
+# ai slop readme
 # foo_deezer
 
 Native foobar2000 component for Deezer. Keeps Deezer Library and Search separate from foobar2000's local Media Library and Album List.
@@ -53,9 +54,9 @@ Version 0.2.1 registers two Default UI elements, an account preferences page,
 a `deezer://track/<id>` input/filesystem, and a native artwork extractor.
 
 - **Deezer Library:** Favorite Tracks, Playlists, Favorite Albums, Followed
-  Artists, Flow, and saved track mixes. Collections are paginated; track views
+  Artists and Flow. Collections are paginated; track views
   expose Load More where supported.
-- **Deezer Search:** public track search without an account, with pagination.
+- **Deezer Search:** public track, artist, playlist, and album search without an account.
 - **Selection:** native Library Viewer Selection, standard context menus,
   drag/drop, clipboard copying, playlist insertion, and double-click playback.
   Deezer tracks are never registered in the local Media Library.
@@ -63,16 +64,34 @@ a `deezer://track/<id>` input/filesystem, and a native artwork extractor.
   collections, mix definitions, and artwork in `<profile>/foodeez/metadata.sqlite`.
   Account credentials are stored separately in `sessions.dpapi` and protected
   with Windows DPAPI for the current Windows user.
-- **Flow/Mix:** refreshes dedicated `Deezer / Flow` and
-  `Deezer / Mix / <artist - track>` playlists. Refresh is refused while the
-  target playlist is playing or locked. Existing playlists are retained.
+- **Flow and Track Mix:** use `Deezer Flow` and `Track Mix (Track Name)` playlist
+  tabs. Both append recommendations while playing with five or fewer tracks left.
+  Playlist updates respect foobar2000 playlist locks.
 
-Open Preferences > Tools > Deezer, add a named profile, enter its ARL, and
-apply. Test Session validates the account session.
-The profile selector in either panel changes the active saved session.
+Open Preferences > Tools > Deezer, enter the single ARL, and apply.
+Test Session validates it. An existing multi-account configuration migrates
+to its previously selected ARL.
+**Send listening data to Deezer for recommendations** is off by default. When
+enabled, Foodeez reports Deezer track IDs and listening time when tracks end or
+are stopped or skipped. Local files and prefetched tracks aren't reported.
 
 Add **Deezer Library** or **Deezer Search** through Default UI layout editing,
 or use foobar2000's generated Library popup commands.
+
+Search supports tracks, artists, playlists, and albums. Artists have
+Discography and Top Tracks branches. Right-click a
+Deezer track and use **Deezer > Save to favorites**, **Add to playlist**, or
+**Track Mix**. Track Mix is available for a single selected track.
+The favorites command becomes **Remove from favorites** when every selected
+track is already a favorite.
+Right-click an artist, album, or playlist in the Deezer tree for **Deezer >
+Add to library** or **Remove from library**. Removing a playlist unfollows it;
+it does not delete the playlist. Albums also expose the standard foobar2000
+track context menu and place their save actions under **Deezer Library**.
+For a favorites indicator, open **Preferences > Display > Default User
+Interface > Playlist View**, add a centered custom column named **Deezer**
+with the pattern `[%deezer_favorite%]`, then right-click the playlist header
+and enable **Columns > Deezer**. The Default UI renders a text heart, not SVG.
 
 Network refreshes and SQLite operations run in host-managed background tasks.
 Closing a panel or starting a replacement request cancels its old task.
@@ -82,10 +101,17 @@ Network failures fall back to cached results and leave an error in the panel.
 
 The provider requests entitled full-track FLAC from Deezer's media service
 and accepts only HTTPS, `FULL`, `FLAC` responses with either `NONE` or
-`BF_CBC_STRIPE` encryption. The component downloads the track into a seekable
-memory buffer (up to 256 MiB), decrypts encrypted blocks on read, and verifies
+`BF_CBC_STRIPE` encryption. The component streams the track in seekable HTTPS
+byte ranges and progressively buffers servers that ignore range requests. It
+decrypts encrypted blocks on read and verifies
 the FLAC header before handing the file to foobar2000's native decoder. It does
 not fall back to MP3 previews, transcode audio, or persist audio or media tokens.
+
+Enable **Deezer: Gapless mode (buffer 5 seconds of the next track)** under
+**Preferences > Advanced > Playback**. It decodes the first five seconds of
+the queued next track or the next playlist item in Default order and hands
+them to the player with the decoder already positioned for the rest.
+Actual gapless output depends on the host, network, and tracks.
 
 Private collection/Flow endpoints may change independently of this component.
 Public metadata does not establish sample rate, bit depth, or bitrate; these
