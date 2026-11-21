@@ -168,19 +168,32 @@ https://www.deezer.com/ajax/gw-light.php
   &input=3
   &api_version=1.0
   &api_token=<checkForm>
-  &arl=true
-  &sid=<arl>
 ```
 
-`deezer.getUserData` bootstraps the session and returns `checkForm`. Family profile enumeration uses `deezer.getChildAccounts`.
+`deezer.getUserData` bootstraps the session and returns `checkForm`. The client
+retains server-issued cookies in memory for the lifetime of the selected profile;
+playlist calls require both the ARL and this session state. Cookies and ARL values
+are never persisted in metadata or logs.
+A token/session error or transient `GATEWAY_ERROR` refreshes `checkForm` once before
+retrying the original request; persistent errors retain the original diagnostic.
+Authenticated playlist tracks use `deezer.pagePlaylist` with `playlist_id`, `nb`,
+`start`, `tab`, `header`, and `lang`. Account playlists use `deezer.pageProfile`
+with `USER_ID` and `tab=playlists`; results are read from `TAB.playlists.data`.
+Favorite albums and followed artists use the same profile endpoint with the
+`albums` and `artists` tabs. Flow uses `radio.getUserRadio`; the native panels
+populate standard Win32 list rows directly after each background fetch.
 
 ## Authentication
 
-The component stores the selected Family profile's ARL/session in DPAPI-protected storage. It does not place credentials in playlists, metadata, or logs.
+The component stores named accounts' ARL sessions in DPAPI-protected storage. It does not place credentials in playlists, metadata, or logs.
 
 Profile switching:
 
-1. Enumerate child profiles.
-2. Load the selected profile's session.
+1. Add a named account with its own ARL.
+2. Load the selected account's session.
 3. Call `deezer.getUserData`.
 4. Cache `checkForm` for subsequent gateway calls.
+
+Panels use foobar2000's core dark mode hooks and their UI element callback
+to track color changes. Account preferences use automatic host theme updates
+and advertise dark mode support. Common controls are themed by the host.

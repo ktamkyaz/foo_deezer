@@ -9,46 +9,57 @@ namespace foodeez {
 
 class DeezerApi {
 public:
+    explicit DeezerApi(abort_callback& aborter = fb2k::noAbort) : aborter_(aborter) {}
+    virtual ~DeezerApi() = default;
     static DeezerApi& get();
 
     void set_arl(std::u8string arl);
     bool has_arl() const;
     json get_user();
-    std::vector<json> get_child_accounts();
 
     TrackList favorite_tracks(int32_t limit = 100, int32_t offset = 0);
     TrackList playlist_tracks(int64_t playlist_id, int32_t limit = 100, int32_t offset = 0);
-    TrackList album_tracks(int64_t album_id);
+    TrackList album_tracks(int64_t album_id, int32_t limit = 100, int32_t offset = 0);
     TrackList artist_top_tracks(int64_t artist_id, int32_t limit = 50);
     TrackList search_tracks(const std::u8string& query, int32_t limit = 50, int32_t offset = 0);
-    std::vector<json> favorite_playlists(int32_t limit = 100);
-    std::vector<json> favorite_albums(int32_t limit = 100);
-    std::vector<json> followed_artists(int32_t limit = 100);
+    std::vector<json> favorite_playlists(int32_t limit = 100, int32_t offset = 0);
+    std::vector<json> favorite_albums(int32_t limit = 100, int32_t offset = 0);
+    std::vector<json> followed_artists(int32_t limit = 100, int32_t offset = 0);
     TrackList flow(int32_t limit = 50);
     TrackList mix(int64_t mix_id, int32_t limit = 100);
+    Track track(int64_t id);
     std::vector<uint8_t> download_image(const std::u8string& url);
+    std::vector<uint8_t> fetch_cover(int64_t album_id, const std::u8string& url);
 
     Track parse_track(const json& value, std::u8string view_key = {}, int32_t position = 0, int64_t added_at = 0);
+    json user_data();
+    json gateway(const std::u8string& method, const json& payload = json::object());
+    json post_json(const wchar_t* host, const wchar_t* path, const json& payload);
 
-private:
+protected:
     struct Response {
         unsigned long status = 0;
         std::u8string body;
         std::u8string content_type;
+        std::vector<std::pair<std::u8string, std::u8string>> cookies;
     };
 
-    Response request(const wchar_t* host, const wchar_t* path, const wchar_t* verb,
+    virtual Response request(const wchar_t* host, const wchar_t* path, const wchar_t* verb,
                      const std::u8string& body,
                      const std::vector<std::pair<std::u8string, std::u8string>>& headers,
                      abort_callback& aborter);
+private:
     std::u8string public_get(const std::u8string& path);
     json parse_public(const std::u8string& body);
-    json gateway(const std::u8string& method, const json& payload = json::object());
+    json gateway_request(const std::u8string& method, const json& payload);
     void ensure_session();
 
     std::u8string arl_;
     std::u8string check_form_;
-    std::mutex session_mutex_;
+    std::map<std::u8string, std::u8string> cookies_;
+    json user_data_;
+    mutable std::recursive_mutex session_mutex_;
+    abort_callback& aborter_;
 };
 
 } // namespace foodeez

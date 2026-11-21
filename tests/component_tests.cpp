@@ -1,0 +1,514 @@
+#include "foodeez.h"
+#include "storage.h"
+#include "deezer_api.h"
+#include "playback.h"
+#include "deezer_crypto.h"
+#include "deezer_stream.h"
+#include <SDK/component.h>
+#include <SDK/file.h>
+#include <fstream>
+#include <cstdlib>
+#include <iostream>
+#include <iterator>
+#include <stdexcept>
+
+namespace {
+int assertions = 0;
+class OfflineHost : public foobar2000_api {
+public:
+    service_class_ref service_enum_find_class(const GUID&) override { return nullptr; }
+    bool service_enum_create(service_ptr_t<service_base>&, service_class_ref, t_size) override { return false; }
+    t_size service_enum_get_count(service_class_ref) override { return 0; }
+    HWND get_main_window() override { return nullptr; }
+    bool assert_main_thread() override { return true; }
+    bool is_main_thread() override { return true; }
+    bool is_shutting_down() override { return false; }
+    const char* get_profile_path() override { return ""; }
+    bool is_initializing() override { return false; }
+    bool is_portable_mode_enabled() override { return true; }
+    bool is_quiet_mode_enabled() override { return true; }
+};
+void require(bool condition, const char* message) {
+    ++assertions;
+    if (!condition) throw std::runtime_error(message);
+}
+template<typename F> void rejects(F&& callback, const char* message) {
+    bool rejected = false;
+    try { callback(); } catch (const std::exception&) { rejected = true; }
+    require(rejected, message);
+}
+
+class FixtureApi : public foodeez::DeezerApi {
+public:
+    explicit FixtureApi(abort_callback& aborter = fb2k::noAbort) : DeezerApi(aborter) {}
+    std::deque<foodeez::json> responses;
+    std::vector<std::wstring> paths;
+    std::vector<foodeez::json> bodies;
+protected:
+    Response request(const wchar_t*, const wchar_t* path, const wchar_t*,
+        const std::u8string& body, const std::vector<std::pair<std::u8string, std::u8string>>&,
+        abort_callback& aborter) override {
+        aborter.check();
+        paths.push_back(path);
+        bodies.push_back(body.empty() ? foodeez::json{} : foodeez::json::parse(body));
+        require(!responses.empty(), "Unexpected API request");
+        auto payload = responses.front(); responses.pop_front();
+        return {200, foodeez::narrow_to_utf8(payload.dump().c_str()), {}};
+    }
+};
+
+foodeez::json session() {
+    return {{"error", foodeez::json::array()}, {"results", {
+        {"checkForm", "fixture-checkform"}, {"USER", {{"USER_ID", "123"}, {"LOVEDTRACKS_ID", "456"},
+        {"OPTIONS", {{"license_token", "fixture-license"}}}}}}}};
+}
+
+// Minimal in-memory file for exercising the decrypting reader offline.
+class MemoryFile : public file_v2 {
+public:
+    explicit MemoryFile(std::vector<uint8_t> data) : data_(std::move(data)) {}
+    t_size read(void* p_buffer, t_size p_bytes, abort_callback& p_abort) override {
+        p_abort.check();
+        if (position_ >= t_filesize(data_.size())) return 0;
+        const t_size chunk = t_size(std::min<t_filesize>(p_bytes, t_filesize(data_.size()) - position_));
+        std::memcpy(p_buffer, data_.data() + position_, chunk);
+        position_ += chunk;
+        return chunk;
+    }
+    void write(const void*, t_size, abort_callback&) override { throw exception_io_denied(); }
+    t_filesize get_size(abort_callback& p_abort) override { p_abort.check(); return t_filesize(data_.size()); }
+    t_filesize get_position(abort_callback&) override { return position_; }
+    void resize(t_filesize, abort_callback&) override { throw exception_io_denied(); }
+    void seek(t_filesize p_position, abort_callback& p_abort) override {
+        p_abort.check();
+        if (p_position > t_filesize(data_.size())) throw exception_io_seek_out_of_range();
+        position_ = p_position;
+    }
+    bool can_seek() override { return true; }
+    bool get_content_type(pfc::string_base&) override { return false; }
+    void reopen(abort_callback& p_abort) override { p_abort.check(); position_ = 0; }
+    bool is_remote() override { return false; }
+    t_filestats2 get_stats2(uint32_t, abort_callback& p_abort) override {
+        p_abort.check();
+        t_filestats2 stats;
+        stats.m_size = t_filesize(data_.size());
+        stats.set_readonly(true);
+        stats.set_file();
+        return stats;
+    }
+
+private:
+    std::vector<uint8_t> data_;
+    t_filesize position_ = 0;
+};
+
+// Encrypts a plaintext stream with the BF_CBC_STRIPE rule (the server-side
+// behavior the component must reverse): every third 2048-byte unit is
+// Blowfish CBC encrypted with the 00-07 IV, short final units stay clear.
+std::vector<uint8_t> stripe_encrypt(const std::array<uint8_t, 16>& key, const std::vector<uint8_t>& plain) {
+    namespace crypto = foodeez::crypto;
+    std::vector<uint8_t> out(plain);
+    const crypto::Blowfish blowfish(key.data(), key.size());
+    for (uint64_t unit = 0; unit * crypto::kStripeBlockSize < out.size(); ++unit) {
+        const size_t offset = size_t(unit * crypto::kStripeBlockSize);
+        const size_t size = std::min(crypto::kStripeBlockSize, out.size() - offset);
+        if (unit % crypto::kStripePeriod != 0 || size != crypto::kStripeBlockSize) continue;
+        std::array<uint8_t, 8> iv{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
+        for (size_t block = 0; block + 8 <= size; block += 8) {
+            uint8_t input[8];
+            for (int i = 0; i < 8; ++i) input[i] = static_cast<uint8_t>(out[offset + block + i] ^ iv[i]);
+            blowfish.encrypt_block(input, out.data() + offset + block);
+            std::memcpy(iv.data(), out.data() + offset + block, sizeof(iv));
+        }
+    }
+    return out;
+}
+
+std::vector<uint8_t> deterministic_bytes(size_t size, uint64_t seed) {
+    std::vector<uint8_t> data(size);
+    for (auto& byte : data) {
+        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+        byte = static_cast<uint8_t>(seed >> 33);
+    }
+    return data;
+}
+
+void crypto_tests() {
+    using namespace foodeez;
+    // MD5 digests computed with an external reference implementation.
+    require(crypto::md5_hex("") == "d41d8cd98f00b204e9800998ecf8427e", "MD5 empty digest failed");
+    require(crypto::md5_hex("12") == "c20ad4d76fe97759aa27a0c99bff6710", "MD5 short digest failed");
+    require(crypto::md5_hex("47862648") == "5cf205ed27a78544c5a2eaa60afbd567", "MD5 track id digest failed");
+    require(crypto::md5_hex(std::string(120, 'x')) == "fb98667f98096de92620b64f46e1c5b5",
+        "MD5 multi-block digest failed");
+
+    // Published Blowfish ECB vectors.
+    const uint8_t zero_key[8]{};
+    const uint8_t zero_block[8]{};
+    const uint8_t ff_key[8]{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    const crypto::Blowfish zero_cipher(zero_key, sizeof(zero_key));
+    const crypto::Blowfish ones_cipher(ff_key, sizeof(ff_key));
+    uint8_t block[8];
+    zero_cipher.encrypt_block(zero_block, block);
+    require(std::memcmp(block, "\x4e\xf9\x97\x45\x61\x98\xdd\x78", 8) == 0, "Blowfish zero vector failed");
+    ones_cipher.encrypt_block(ff_key, block);
+    require(std::memcmp(block, "\x51\x86\x6f\xd5\xb8\x5e\xcb\x8a", 8) == 0, "Blowfish ones vector failed");
+    uint8_t restored[8];
+    ones_cipher.decrypt_block(block, restored);
+    require(std::memcmp(restored, ff_key, 8) == 0, "Blowfish ECB decrypt failed");
+
+    // ECB round trips with the 16-byte key shape Deezer uses.
+    const auto round_key = crypto::deezer_blowfish_key(47862648);
+    const crypto::Blowfish round_cipher(round_key.data(), round_key.size());
+    uint64_t seed = 0x0123456789abcdefull;
+    for (int i = 0; i < 8; ++i) {
+        uint8_t plain[8], encrypted[8];
+        for (auto& byte : plain) {
+            seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+            byte = static_cast<uint8_t>(seed >> 33);
+        }
+        round_cipher.encrypt_block(plain, encrypted);
+        round_cipher.decrypt_block(encrypted, restored);
+        require(std::memcmp(restored, plain, 8) == 0, "Blowfish ECB round trip failed");
+    }
+
+    // Deezer's stream key derivation (golden vectors from an external implementation).
+    require(crypto::deezer_blowfish_key(12) ==
+            std::array<uint8_t, 16>{0x65, 0x67, 0x67, 0x3a, 0x30, 0x3c, 0x70, 0x6d,
+                0x3f, 0x7e, 0x75, 0x39, 0x38, 0x6e, 0x65, 0x38}, "Deezer key derivation vector failed");
+    require(crypto::deezer_blowfish_key(47862648) ==
+            std::array<uint8_t, 16>{0x31, 0x62, 0x62, 0x6c, 0x60, 0x6c, 0x73, 0x31,
+                0x32, 0x2c, 0x71, 0x33, 0x65, 0x6e, 0x63, 0x32}, "Second Deezer key derivation vector failed");
+
+    // Stripe rule: non-stripe units and short final units stay cleartext.
+    std::array<uint8_t, 8> probe{1, 2, 3, 4, 5, 6, 7, 8};
+    const auto probe_copy = probe;
+    crypto::stripe_decrypt_unit(round_key, 1, probe.data(), probe.size());
+    require(probe == probe_copy, "Non-stripe unit was decrypted");
+    crypto::stripe_decrypt_unit(round_key, 3, probe.data(), 4);
+    require(probe == probe_copy, "Short final unit was decrypted");
+
+    // End-to-end: a stripe encrypted stream read back through the decrypting reader.
+    auto plaintext = deterministic_bytes(3 * 6144 + 1000, 0x9e3779b97f4a7c15ull);
+    auto ciphertext = stripe_encrypt(round_key, plaintext);
+    require(!std::equal(plaintext.begin(), plaintext.begin() + 2048, ciphertext.begin()),
+        "Stripe encryption did not change the first unit");
+    require(std::equal(plaintext.begin() + 2048, plaintext.begin() + 4096, ciphertext.begin() + 2048),
+        "Stripe encryption touched a cleartext unit");
+    require(std::equal(plaintext.begin() + 18432, plaintext.end(), ciphertext.begin() + 6144 * 3),
+        "Stripe encryption touched the final short unit");
+    file::ptr wrapped = new service_impl_t<DeezerStripeFile>(
+        new service_impl_t<MemoryFile>(ciphertext), round_key);
+    std::vector<uint8_t> decoded(plaintext.size());
+    require(wrapped->read(decoded.data(), decoded.size(), fb2k::noAbort) == decoded.size(),
+        "Decrypting reader did not return the full stream");
+    require(decoded == plaintext, "Sequential stripe decryption failed");
+    require(wrapped->get_size(fb2k::noAbort) == t_filesize(plaintext.size()), "Decrypted stream size changed");
+    for (const t_filesize offset : {t_filesize(0), t_filesize(1), t_filesize(2047), t_filesize(2048),
+             t_filesize(6143), t_filesize(6145), t_filesize(12287), t_filesize(13000),
+             t_filesize(plaintext.size() - 1)}) {
+        wrapped->seek(offset, fb2k::noAbort);
+        uint8_t window[97]{};
+        const t_size got = wrapped->read(window, sizeof(window), fb2k::noAbort);
+        const auto expected = t_size(std::min<t_filesize>(sizeof(window), t_filesize(plaintext.size()) - offset));
+        require(got == expected && std::memcmp(window, plaintext.data() + offset, got) == 0,
+            "Decrypting reader seek failed");
+    }
+    wrapped->reopen(fb2k::noAbort);
+    std::vector<uint8_t> again(64);
+    require(wrapped->read(again.data(), again.size(), fb2k::noAbort) == again.size() &&
+        std::equal(again.begin(), again.end(), plaintext.begin()), "Decrypting reader reopen failed");
+}
+
+void parser_tests() {
+    using namespace foodeez;
+    auto public_track = parse_track_json({
+        {"id", 123}, {"title", "Song (Live)"}, {"title_short", "Song"}, {"duration", 125},
+        {"artist", {{"id", 9}, {"name", "Artist"}}},
+        {"album", {{"id", 5}, {"title", "Album"}, {"cover_big", "https://example.test/cover.jpg"}}},
+        {"isrc", "TEST00000001"}, {"track_position", 3}, {"disk_number", 2}});
+    require(public_track.title == u8"Song (Live)", "Track version was truncated");
+    require(public_track.duration_ms == 125000 && public_track.id == 123, "Public metadata parsing failed");
+    require(public_track.sample_rate == 0 && public_track.bitrate == 0, "Unknown audio quality was fabricated");
+    auto gateway_track = parse_track_json({{"SNG_ID", "789"}, {"SNG_TITLE", "Title"}, {"VERSION", "(Live)"},
+        {"ART_ID", "9"}, {"ART_NAME", "Artist"}, {"ALB_ID", "5"}, {"ALB_TITLE", "Album"},
+        {"DURATION", "123"}, {"TRACK_NUMBER", "2"}, {"ALB_PICTURE", "picturehash"}});
+    require(gateway_track.id == 789 && gateway_track.duration_ms == 123000, "Gateway string IDs or duration not parsed");
+    require(gateway_track.title == u8"Title (Live)" && gateway_track.track_no == 2, "Gateway metadata parsing failed");
+    require(gateway_track.cover_url.find(u8"picturehash") != std::u8string::npos, "Gateway artwork URL was lost");
+    auto tracks = tracks_from_payload({{"results", {{"SONGS", {{"data", json::array({
+        {{"SNG_ID", "789"}, {"SNG_TITLE", "Title"}}, {{"track", {{"id", 123}, {"title", "Song"}}}}, {{"title", "Missing ID"}}
+    })}}}}}});
+    require(tracks.size() == 2, "Nested gateway payload or missing-ID filtering failed");
+    require(track_id_from_path("deezer://track/123") == 123, "Valid track path was rejected");
+    for (auto path : {"deezer://track/-1", "deezer://track/0", "deezer://track/1/extra", "deezer://track/123?secret",
+        "deezer://track/99999999999999999999", "file://123"})
+        require(track_id_from_path(path) == 0, "Malformed track path was accepted");
+    require(url_encode(u8"A B&\u041c") == u8"A%20B%26%D0%9C", "UTF-8 URL encoding failed");
+    require(json_int({{"id", "9223372036854775808"}}, "id", -1) == -1, "Integer overflow was accepted");
+    auto restored = json(public_track).get<Track>();
+    require(restored.id == public_track.id && restored.isrc == public_track.isrc &&
+        restored.title == public_track.title && restored.path == public_track.path, "Metadata JSON round trip failed");
+    file_info_impl info;
+    track_to_info(public_track, info);
+    require(std::string(info.meta_get("TITLE", 0)) == "Song (Live)", "Native title metadata failed");
+    require(info.info_get("samplerate") == nullptr && info.info_get("encoding") == nullptr, "Native info fabricates quality");
+    require(info.get_length() == 125.0, "Native duration metadata failed");
+}
+
+void storage_tests(const std::filesystem::path& directory) {
+    using namespace foodeez;
+    std::filesystem::create_directories(directory);
+    const auto path = directory / L"cache.sqlite";
+    auto t = parse_track_json({{"id", 123}, {"title", "Rich track"}, {"isrc", "TEST00000001"},
+        {"album", {{"id", 5}, {"title", "Album"}, {"cover_big", "https://example.test/art.jpg"}}}});
+    {
+        Cache db(path);
+        db.put_view("profile-a", "favorites", {t, t});
+        require(db.view("profile-a", "favorites")->size() == 2, "Playlist duplicates were lost");
+        require(!db.view("profile-b", "favorites"), "Profile collection cache leaked across accounts");
+        auto reduced = parse_track_json({{"id", 123}, {"title", "Refreshed"}});
+        db.put_tracks({reduced});
+        auto cached = db.track(123);
+        require(cached && cached->album_id == 5 && cached->isrc == u8"TEST00000001", "Sparse refresh overwrote richer metadata");
+        db.put_image("https://example.test/art.jpg", {1, 2, 3, 4});
+        require(db.image("https://example.test/art.jpg") == std::vector<uint8_t>({1,2,3,4}), "Artwork cache round trip failed");
+        db.put_view("profile-a", "empty", {});
+        require(db.view("profile-a", "empty").has_value() && db.view("profile-a", "empty")->empty(), "Empty cached collection lost");
+    }
+    {
+        Cache reopened(path);
+        require(reopened.track(123).has_value(), "Track cache did not persist");
+        require(reopened.view("profile-a", "favorites")->size() == 2, "Collection cache did not persist");
+    }
+    auto& sessions = Sessions::get();
+    sessions.initialize(directory);
+    const std::u8string token(192, u8'a');
+    auto key = new_profile_key();
+    sessions.save({{key, u8"Test profile", token}}, key);
+    std::ifstream stream(directory / L"sessions.dpapi", std::ios::binary);
+    std::string encrypted((std::istreambuf_iterator<char>(stream)), {});
+    stream.close();
+    require(encrypted.find(bytes(token)) == std::string::npos, "ARL persisted in plaintext");
+    sessions.initialize(directory);
+    require(sessions.selected().arl == token && sessions.selected().key == key, "DPAPI session round trip failed");
+    rejects([&] { sessions.save({{key, u8"Bad profile", u8"secret\r\nCookie: injected"}}, key); }, "Invalid ARL was accepted");
+    require(sessions.selected().arl == token, "Rejected save changed the active session");
+    sessions.save({}, "");
+    require(sessions.selected().arl.empty() && sessions.profiles().empty(), "Session removal failed");
+}
+
+void list_view_tests() {
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES};
+    require(InitCommonControlsEx(&controls) != FALSE, "List-view initialization failed");
+    HWND parent = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPED, 0, 0, 500, 400, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    require(parent != nullptr, "List-view test parent creation failed");
+    HWND list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS | WS_TABSTOP,
+        0, 0, 500, 400, parent, reinterpret_cast<HMENU>(207), GetModuleHandleW(nullptr), nullptr);
+    require(list != nullptr, "List-view test control creation failed");
+    for (int column = 0; column < 5; ++column) {
+        LVCOLUMNW definition{}; definition.mask = LVCF_TEXT | LVCF_WIDTH; definition.cx = 100;
+        definition.pszText = const_cast<wchar_t*>(L"Column");
+        require(ListView_InsertColumn(list, column, &definition) == column, "List-view column insertion failed");
+    }
+    std::wstring title = L"1";
+    LVITEMW item{}; item.mask = LVIF_TEXT; item.pszText = title.data();
+    const int row = ListView_InsertItem(list, &item);
+    require(row == 0 && ListView_GetItemCount(list) == 1, "List-view row insertion failed");
+    DestroyWindow(parent);
+}
+
+void api_tests() {
+    using namespace foodeez;
+    FixtureApi api;
+    api.set_arl(std::u8string(192, u8'a'));
+    api.responses = {session(), {{"error", json::array()}, {"results", {{"data", json::array({{{"SNG_ID", "12"}, {"SNG_TITLE", "Song"}}})}}}}};
+    auto favorites = api.favorite_tracks(100, 100);
+    require(api.paths.size() == 2 && api.paths[0].find(L"deezer.getUserData") != std::wstring::npos,
+        "Session was not bootstrapped before a gateway request");
+    require(api.paths[1].find(L"method=deezer.pagePlaylist") != std::wstring::npos &&
+        api.bodies[1].at("playlist_id") == 456 && api.bodies[1].at("start") == 100 &&
+        api.bodies[1].at("nb") == 100, "Favorites page model/pagination is wrong");
+    require(favorites.size() == 1 && favorites[0].id == 12, "Gateway results were not unwrapped");
+    api.set_arl(std::u8string(192, u8'b')); api.responses = {session()};
+    api.get_user();
+    require(api.paths.back().find(L"deezer.getUserData") != std::wstring::npos, "Profile switch reused another account session");
+    FixtureApi invalid; invalid.set_arl(std::u8string(192, u8'a'));
+    invalid.responses = {{{"error", json::array()}, {"results", {{"checkForm", "x"}, {"USER", {{"USER_ID", 0}}}}}}};
+    rejects([&] { invalid.get_user(); }, "Logged-out session was accepted");
+    FixtureApi errors; errors.set_arl(std::u8string(192, u8'a'));
+    errors.responses = {{{"error", {{"VALID_TOKEN_REQUIRED", "expired"}}}, {"results", json::object()}}};
+    rejects([&] { errors.get_user(); }, "Gateway error was accepted as empty results");
+    FixtureApi model; model.set_arl(std::u8string(192, u8'a'));
+    model.responses = {session(), {{"error", {{"MODEL_VALIDATION_ERROR", "sensitive response data"}}},
+        {"results", json::object()}}};
+    std::string diagnostic;
+    try { model.gateway(u8"model.test"); }
+    catch (const exception_io_data& e) { diagnostic = e.what(); }
+    require(diagnostic.find("MODEL_VALIDATION_ERROR") != std::string::npos &&
+        diagnostic.find("model.test") != std::string::npos &&
+        diagnostic.find("sensitive response data") == std::string::npos, "Gateway error diagnostic lost context or exposed response data");
+    FixtureApi playlist;
+    playlist.responses = {{{"data", json::array()}}};
+    require(playlist.playlist_tracks(789, 20, 40).empty() &&
+        playlist.paths[0].find(L"/playlist/789/tracks") != std::wstring::npos &&
+        playlist.paths[0].find(L"limit=20") != std::wstring::npos && playlist.paths[0].find(L"index=40") != std::wstring::npos,
+        "Selected playlist public endpoint/pagination is wrong");
+    FixtureApi renewed; renewed.set_arl(std::u8string(192, u8'a'));
+    renewed.responses = {session(),
+        {{"error", {{"VALID_TOKEN_REQUIRED", "expired"}}}, {"results", json::object()}}, session(),
+        {{"error", json::array()}, {"results", {{"data", json::array({{{"SNG_ID", "12"}, {"SNG_TITLE", "Song"}}})}}}}};
+    auto renewed_result = renewed.gateway(u8"test.method");
+    require(renewed_result.contains("data") && renewed.paths.size() == 4 &&
+        renewed.paths[3].find(L"api_token=fixture-checkform") != std::wstring::npos,
+        "Expired playlist token was not refreshed and retried");
+    FixtureApi playlists; playlists.set_arl(std::u8string(192, u8'a'));
+    playlists.responses = {session(), {{"error", json::array()}, {"results", {{"TAB", {{"playlists",
+        {{"data", json::array({{{"PLAYLIST_ID", "99"}, {"TITLE", "Mixes"}}})}}}}}}}}};
+    auto playlist_page = playlists.favorite_playlists();
+    require(playlist_page.size() == 1 && json_int(playlist_page[0], "PLAYLIST_ID") == 99 &&
+        playlists.paths.size() == 2 && playlists.paths[1].find(L"method=deezer.pageProfile") != std::wstring::npos &&
+        playlists.bodies[1].at("tab") == "playlists", "Profile playlist collection request failed");
+    FixtureApi collections; collections.set_arl(std::u8string(192, u8'a'));
+    collections.responses = {session(),
+        {{"error", json::array()}, {"results", {{"TAB", {{"albums", {{"data", json::array({{{"ALB_ID", "5"}, {"ALB_TITLE", "Album"}}})}}}}}}}},
+        {{"error", json::array()}, {"results", {{"TAB", {{"artists", {{"data", json::array({{{"ART_ID", "9"}, {"ART_NAME", "Artist"}}})}}}}}}}},
+        {{"error", json::array()}, {"results", {{"data", json::array({{{"SNG_ID", "12"}, {"SNG_TITLE", "Flow track"}}})}}}}};
+    auto albums = collections.favorite_albums();
+    auto artists = collections.followed_artists();
+    auto flow = collections.flow(10);
+    require(albums.size() == 1 && json_int(albums[0], "ALB_ID") == 5 &&
+        collections.paths[1].find(L"method=deezer.pageProfile") != std::wstring::npos && collections.bodies[1].at("tab") == "albums",
+        "Favorite albums pageProfile migration failed");
+    require(artists.size() == 1 && json_int(artists[0], "ART_ID") == 9 && collections.bodies[2].at("tab") == "artists",
+        "Followed artists pageProfile migration failed");
+    require(flow.size() == 1 && flow[0].id == 12 && collections.paths[3].find(L"method=radio.getUserRadio") != std::wstring::npos,
+        "Flow radio method or track parsing failed");
+    require(result_matches_profile(true, {}, {}) && result_matches_profile(true, {"account"}, {}) &&
+        !result_matches_profile(false, {"other"}, {"account"}) && result_matches_profile(false, {"account"}, {"account"}),
+        "Search results were coupled to the selected account");
+    abort_callback_impl cancelled; cancelled.set();
+    FixtureApi aborted(cancelled); aborted.set_arl(std::u8string(192, u8'a')); aborted.responses = {session()};
+    rejects([&] { aborted.get_user(); }, "Cancelled request was executed");
+    require(aborted.paths.empty(), "Cancellation did not prevent transport");
+    FixtureApi search;
+    search.responses = {{{"data", json::array({{{"id", 8}, {"title", "Search result"}}})}}};
+    auto search_page = search.search_tracks(u8"A & B", 100, 200);
+    require(search_page.size() == 1 && search.paths[0].find(L"index=200") != std::wstring::npos &&
+        search.paths[0].find(L"A%20%26%20B") != std::wstring::npos, "Public search URL pagination/escaping failed");
+
+    FixtureApi playback; playback.set_arl(std::u8string(192, u8'a'));
+    playback.responses = {session(), {{"error", json::array()}, {"results", {{"TRACK_TOKEN", "fixture-track-token"}}}},
+        json::parse(R"({"data":[{"media":[{"type":"FULL","format":"MP3_128","cipher":{"type":"NONE"},"sources":[{"url":"https://example.test/preview"}]}]}]})")};
+    rejects([&] { PlaybackProvider::get().resolve({12}, playback, fb2k::noAbort); }, "MP3 fallback was accepted");
+    require(playback.bodies.back().at("media")[0].at("formats")[0].at("format") == "FLAC", "Provider did not request FLAC first");
+    FixtureApi encrypted; encrypted.set_arl(std::u8string(192, u8'a'));
+    encrypted.responses = {session(), {{"error", json::array()}, {"results", {{"TRACK_TOKEN", "fixture-track-token"}}}},
+        json::parse(R"({"data":[{"media":[{"type":"FULL","format":"FLAC","cipher":{"type":"BF_CBC_STRIPE"},"sources":[{"url":"https://example.test/encrypted"}]}]}]})")};
+    const auto encrypted_stream = PlaybackProvider::get().resolve({12}, encrypted, fb2k::noAbort);
+    require(encrypted_stream.encrypted &&
+        std::string(encrypted_stream.media_url) == "https://example.test/encrypted",
+        "Encrypted FLAC stream was not marked for decryption");
+    FixtureApi flac; flac.set_arl(std::u8string(192, u8'a'));
+    flac.responses = {session(), {{"error", json::array()}, {"results", {{"TRACK_TOKEN", "fixture-track-token"}}}},
+        json::parse(R"({"data":[{"media":[{"type":"FULL","format":"FLAC","cipher":{"type":"NONE"},"sources":[{"url":"https://example.test/full.flac"}]}]}]})")};
+    require(std::string(PlaybackProvider::get().resolve({12}, flac, fb2k::noAbort).media_url) == "https://example.test/full.flac",
+        "Full FLAC provider response was rejected");
+}
+}
+
+int wmain(int argc, wchar_t** argv) {
+    try {
+        static OfflineHost host;
+        g_foobar2000_api = &host;
+        require(argc >= 2 && argc <= 4, "Pass an isolated test data directory and optional live-test flags");
+        foodeez::Cache::initialize(argv[1]);
+        crypto_tests(); parser_tests(); storage_tests(argv[1]); list_view_tests(); api_tests();
+        int panels = 0, input = 0, art = 0, preferences = 0;
+        for (auto factory = service_factory_base::__internal__list; factory; factory = factory->__internal__next) {
+            auto guid = factory->get_class_guid();
+            if (guid == ui_element::class_guid) ++panels;
+            if (guid == input_entry::class_guid) ++input;
+            if (guid == album_art_extractor::class_guid) ++art;
+            if (guid == preferences_page::class_guid) ++preferences;
+        }
+        require(panels == 2 && input == 1 && art == 1 && preferences == 1, "Native services were not registered");
+        if (argc == 3 && std::wstring_view(argv[2]) == L"--live-search" ||
+            argc == 4 && std::wstring_view(argv[2]) == L"--live-search") {
+            foodeez::DeezerApi api;
+            auto tracks = api.search_tracks(u8"Daft Punk", 2, 0);
+            require(!tracks.empty() && tracks.front().id > 0 && !tracks.front().title.empty(),
+                "Live public search returned no usable metadata");
+            std::cout << "PASS: live public Deezer search returned " << tracks.size() << " tracks\n";
+        }
+        const bool liveAccount = argc == 3 && std::wstring_view(argv[2]) == L"--live-account" ||
+            argc == 4 && std::wstring_view(argv[3]) == L"--live-account";
+        if (liveAccount) {
+            const char* credential = std::getenv("FOODEEZ_TEST_ARL");
+            require(credential && *credential, "Authenticated test fixture was not supplied");
+            foodeez::DeezerApi api;
+            api.set_arl(foodeez::narrow_to_utf8(credential));
+            auto user = api.get_user();
+            require(foodeez::json_int(user, "USER_ID") > 0, "Live session returned no user");
+            auto favoriteTracks = api.favorite_tracks(10, 0);
+            require(!favoriteTracks.empty(), "Live favorite tracks returned no usable tracks");
+            auto playlists = api.favorite_playlists(10, 0);
+            require(!playlists.empty(), "Live playlist collection returned no playlists");
+            auto playlist_id = foodeez::json_int(playlists.front(), "PLAYLIST_ID",
+                foodeez::json_int(playlists.front(), "id"));
+            require(playlist_id > 0, "Live playlist returned no usable identifier");
+            auto tracks = api.playlist_tracks(playlist_id, 10, 0);
+            require(!tracks.empty() && tracks.front().id > 0, "Live playlist returned no usable tracks");
+            auto albums = api.favorite_albums(10, 0);
+            require(!albums.empty(), "Live favorite albums returned no albums");
+            auto artists = api.followed_artists(10, 0);
+            require(!artists.empty(), "Live followed artists returned no artists");
+            auto flow = api.flow(10);
+            require(!flow.empty() && flow.front().id > 0, "Live Flow returned no usable tracks");
+            std::cout << "PASS: live account returned " << playlists.size() << " playlists, " << albums.size() <<
+                " albums, " << artists.size() << " artists, " << tracks.size() << " playlist tracks, and " <<
+                flow.size() << " Flow tracks\n";
+        }
+        const bool livePlayback = argc == 3 && std::wstring_view(argv[2]) == L"--live-playback";
+        if (livePlayback) {
+            const char* credential = std::getenv("FOODEEZ_TEST_ARL");
+            require(credential && *credential, "Authenticated playback fixture was not supplied");
+            constexpr int64_t trackId = 350010351;
+            foodeez::DeezerApi api;
+            api.set_arl(foodeez::narrow_to_utf8(credential));
+            const auto stream = foodeez::PlaybackProvider::get().resolve({trackId}, api, fb2k::noAbort);
+            // Use the component's media reader; only the host decoder is unavailable here.
+            auto media = foodeez::open_deezer_flac(stream, fb2k::noAbort);
+            unsigned char marker[4]{};
+            media->read_object(marker, sizeof(marker), fb2k::noAbort);
+            require(std::memcmp(marker, "fLaC", sizeof(marker)) == 0,
+                "Live playback stream did not decode to a FLAC signature");
+            media->seek(4, fb2k::noAbort);
+            unsigned char header[4]{};
+            media->read_object(header, sizeof(header), fb2k::noAbort);
+            require((header[0] & 0x7f) == 0 && (header[1] << 16 | header[2] << 8 | header[3]) == 34,
+                "Live playback stream has no FLAC STREAMINFO block");
+            unsigned char streaminfo[34]{};
+            media->read_object(streaminfo, sizeof(streaminfo), fb2k::noAbort);
+            auto bits = [&streaminfo](unsigned at, unsigned count) {
+                uint64_t value = 0;
+                for (unsigned bit = at; bit < at + count; ++bit)
+                    value = (value << 1) | ((streaminfo[bit / 8] >> (7 - bit % 8)) & 1);
+                return value;
+            };
+            const unsigned rate = unsigned(bits(80, 20));
+            const unsigned channels = unsigned(bits(100, 3)) + 1;
+            const unsigned depth = unsigned(bits(103, 5)) + 1;
+            const uint64_t samples = bits(108, 36);
+            require(rate >= 8000 && rate <= 192000 && channels >= 1 && channels <= 8 && depth >= 4 && depth <= 32 &&
+                    samples > 0, "Live playback FLAC STREAMINFO is not a decodable audio stream");
+            std::cout << "PASS: track 350010351 resolved and decrypted to FLAC (" <<
+                (stream.encrypted ? "encrypted/decrypted" : "clear") << ", " << rate << " Hz, " <<
+                channels << " ch, " << depth << " bit, " << samples << " samples)\n";
+        }
+        std::cout << "PASS: " << assertions << " assertions (metadata, gateway/session, cancellation, DPAPI, SQLite, provider, registrations)\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "FAIL: " << e.what() << "\n"; return 1;
+    }
+}
