@@ -94,13 +94,15 @@ int64_t json_int(const json& value, std::string_view name, int64_t fallback) {
 }
 
 std::u8string cover_url(const json& album) {
-    for (const char* key : {"cover_xl", "cover_big", "cover_medium"}) {
-        if (album.contains(key) && album.at(key).is_string()) {
-            const auto& value = album.at(key).get_ref<const std::string&>();
-            return {reinterpret_cast<const char8_t*>(value.data()), value.size()};
-        }
+    for (const char* key : {"cover_xl", "cover_big", "cover_medium", "cover", "cover_small"}) {
+        auto url = json_text(album, key);
+        if (url.starts_with(u8"https://")) return url;
     }
     return {};
+}
+
+static int64_t track_added_at(const json& value) {
+    return json_int(value, "DATE_ADD", json_int(value, "time_add", json_int(value, "TIME_ADD")));
 }
 
 Track parse_track_json(const json& value, std::u8string view_key, int32_t position, int64_t added_at) {
@@ -144,11 +146,18 @@ Track parse_track_json(const json& value, std::u8string view_key, int32_t positi
     out.track_no = static_cast<int32_t>(json_int(value, "track_position", json_int(value, "TRACK_NUMBER")));
     out.disc_number = json_int(value, "disk_number", json_int(value, "DISK_NUMBER", 1));
     if (value.contains("gain") && value.at("gain").is_number()) out.gain = value.at("gain").get<double>();
-    out.added_at = added_at ? added_at : json_int(value, "time_add");
+    out.added_at = added_at > 0 ? added_at : track_added_at(value);
     if (out.id) out.path = make_track_path(out.id);
     out.view_key = std::move(view_key);
     out.position = position;
     return out;
+}
+
+const json* track_rows(const json& value) {
+    for (const auto* key : {"results", "SONGS", "tracks", "data"}) {
+        if (value.contains(key)) if (auto rows = track_rows(value.at(key))) return rows;
+    }
+    return value.is_array() ? &value : nullptr;
 }
 
 TrackList tracks_from_payload(const json& value) {
@@ -156,17 +165,10 @@ TrackList tracks_from_payload(const json& value) {
     int32_t position = 0;
     auto append = [&](const json& item) {
         const json& raw = item.contains("track") ? item.at("track") : item;
-        Track track = parse_track_json(raw, {}, position++, 0);
+        Track track = parse_track_json(raw, {}, position++, track_added_at(item));
         if (track.id) result.push_back(std::move(track));
     };
-    if (value.contains("results")) return tracks_from_payload(value.at("results"));
-    if (value.contains("SONGS")) return tracks_from_payload(value.at("SONGS"));
-    if (value.contains("tracks")) return tracks_from_payload(value.at("tracks"));
-    if (value.contains("data") && value.at("data").is_array()) {
-        for (const auto& item : value.at("data")) append(item);
-    } else if (value.is_array()) {
-        for (const auto& item : value) append(item);
-    }
+    if (auto rows = track_rows(value)) for (const auto& item : *rows) append(item);
     return result;
 }
 

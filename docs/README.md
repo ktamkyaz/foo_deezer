@@ -1,4 +1,4 @@
-# foodeez
+# foo_deezer
 
 Native foobar2000 component for Deezer. Keeps Deezer Library and Search separate from foobar2000's local Media Library and Album List.
 

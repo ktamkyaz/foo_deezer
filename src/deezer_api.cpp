@@ -1,7 +1,14 @@
 #include "deezer_api.h"
 #include "storage.h"
+#include <set>
 
 namespace foodeez {
+namespace {
+json playlist_page(DeezerApi& api, int64_t id, int32_t limit, int32_t offset) {
+    return api.gateway(u8"deezer.pagePlaylist", {{"playlist_id", id}, {"nb", limit}, {"start", offset},
+        {"tab", 0}, {"header", true}, {"lang", "en"}});
+}
+} // namespace
 
 DeezerApi& DeezerApi::get() {
     static DeezerApi api;
@@ -36,9 +43,36 @@ TrackList DeezerApi::favorite_tracks(int32_t limit, int32_t offset) {
     return playlist_tracks(id, limit, offset);
 }
 
+TrackList DeezerApi::all_favorite_tracks() {
+    const auto id = json_int(get_user(), "LOVEDTRACKS_ID");
+    if (id <= 0) throw exception_io_data("Deezer did not return a Favorites playlist for this profile");
+    TrackList tracks;
+    std::set<int64_t> seen;
+    json previous_unusable_rows;
+    constexpr int32_t page_size = 100;
+    for (int32_t offset = 0;;) {
+        aborter_.check();
+        const auto payload = playlist_page(*this, id, page_size, offset);
+        const auto* rows = track_rows(payload);
+        if (!rows) throw exception_io_data("Invalid Deezer favorites page");
+        if (rows->empty()) break;
+        auto page = tracks_from_payload(*rows);
+        const auto before = tracks.size();
+        for (auto& track : page) if (seen.insert(track.id).second) tracks.push_back(std::move(track));
+        if ((!page.empty() && tracks.size() == before) || (page.empty() && *rows == previous_unusable_rows) ||
+            rows->size() > static_cast<size_t>(INT32_MAX - offset))
+            throw exception_io_data("Deezer favorites pagination did not advance");
+        previous_unusable_rows = page.empty() ? *rows : json{};
+        offset += static_cast<int32_t>(rows->size());
+    }
+    std::stable_sort(tracks.begin(), tracks.end(), [](const Track& a, const Track& b) {
+        return a.added_at > b.added_at;
+    });
+    return tracks;
+}
+
 TrackList DeezerApi::playlist_tracks(int64_t playlist_id, int32_t limit, int32_t offset) {
-    if (has_arl()) return tracks_from_payload(gateway(u8"deezer.pagePlaylist",
-        {{"playlist_id", playlist_id}, {"nb", limit}, {"start", offset}, {"tab", 0}, {"header", true}, {"lang", "en"}}));
+    if (has_arl()) return tracks_from_payload(playlist_page(*this, playlist_id, limit, offset));
     std::u8string path = u8"playlist/" + utf8_from_int64(playlist_id) + u8"/tracks?limit=" + utf8_from_int32(limit) + u8"&index=" + utf8_from_int32(offset);
     return tracks_from_payload(parse_public(public_get(path)));
 }

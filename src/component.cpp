@@ -2,7 +2,7 @@
 #include <SDK/componentversion.h>
 #include "storage.h"
 
-DECLARE_COMPONENT_VERSION("Foodeez", "0.2.1", "Native Deezer Library and Search for foobar2000.\nFull-track FLAC playback requires an entitled account.");
+DECLARE_COMPONENT_VERSION("Deezer", "0.2.1", "Native Deezer Library and Search for foobar2000.");
 VALIDATE_COMPONENT_FILENAME("foo_deezer.dll");
 
 namespace foodeez {

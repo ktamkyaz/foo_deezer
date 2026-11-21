@@ -5,13 +5,16 @@
 #include <SDK/contextmenu_manager.h>
 #include <SDK/ole_interaction.h>
 #include <SDK/coreDarkMode.h>
+#include <SDK/search_tools.h>
 #include <atomic>
+#include <map>
 #include <set>
 
 namespace foodeez {
 namespace {
-constexpr int id_profiles = 200, id_account = 201, id_query = 202, id_search = 203,
-    id_refresh = 204, id_more = 205, id_tree = 206, id_tracks = 207;
+constexpr int id_filter = 200, id_group = 201, id_query = 202, id_search = 203,
+    id_refresh = 204, id_more = 205, id_tree = 206;
+constexpr char selection_playlist[] = "Library Viewer Selection";
 enum class ViewKind { Favorites, Playlists, Albums, Artists, Flow, Mixes, Playlist, Album, Artist, Mix, Search };
 struct View {
     ViewKind kind = ViewKind::Favorites;
@@ -59,7 +62,7 @@ public:
     ~TrackPanel() override {
         life_->owner = nullptr;
         if (job_) job_->aborter.set();
-        if (IsWindow(list_)) RemoveWindowSubclass(list_, child_procedure, 2);
+        if (IsWindow(tree_)) RemoveWindowSubclass(tree_, child_procedure, 2);
         if (IsWindow(query_)) RemoveWindowSubclass(query_, child_procedure, 1);
         holder_.release(); destroy();
         if (brush_) DeleteObject(brush_);
@@ -76,7 +79,7 @@ public:
         auto query = bytes(utf8_from_wide(text(query_)));
         return ui_element_config::g_create(get_guid(), query.data(), query.size());
     }
-    void set_default_focus() override { SetFocus(search_ ? query_ : list_); }
+    void set_default_focus() override { SetFocus(search_ ? query_ : tree_); }
     ui_element_min_max_info get_min_max_info() override {
         ui_element_min_max_info info;
         info.m_min_width = scale(search_ ? 270 : 380); info.m_min_height = scale(180); return info;
@@ -92,31 +95,25 @@ protected:
         case WM_CREATE: initialize(); return 0;
         case WM_SIZE: layout(); return 0;
         case WM_TIMER:
+            if (wp == 2) {
+                KillTimer(window(), 2); rebuild_results(); return 0;
+            }
             if (revision_ != Sessions::get().revision()) {
-                revision_ = Sessions::get().revision(); refill_profiles(); reset_view();
+                revision_ = Sessions::get().revision(); reset_view();
             }
             return 0;
         case WM_SETFOCUS: set_default_focus(); return 0;
         case WM_COMMAND:
             switch (LOWORD(wp)) {
-            case id_account: ui_control::get()->show_preferences(guid_preferences); return 0;
-            case id_profiles:
-                if (HIWORD(wp) == CBN_SELCHANGE) {
-                    int index = static_cast<int>(SendMessageW(profiles_, CB_GETCURSEL, 0, 0));
-                    auto profiles = Sessions::get().profiles();
-                    if (index >= 0 && index < static_cast<int>(profiles.size())) {
-                        Sessions::get().save(profiles, profiles[index].key);
-                        revision_ = Sessions::get().revision(); reset_view();
-                    }
-                }
-                return 0;
+            case id_filter: if (HIWORD(wp) == EN_CHANGE) SetTimer(window(), 2, 250, nullptr); return 0;
+            case id_group: if (HIWORD(wp) == CBN_SELCHANGE) rebuild_results(); return 0;
             case id_search: case id_refresh: refresh(false); return 0;
             case id_more: refresh(true); return 0;
             }
             break;
         case WM_NOTIFY: return notification(reinterpret_cast<NMHDR*>(lp));
         case WM_CONTEXTMENU:
-            if (reinterpret_cast<HWND>(wp) == list_) {
+            if (reinterpret_cast<HWND>(wp) == tree_) {
                 POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
                 context_menu(point); return 0;
             }
@@ -130,7 +127,7 @@ protected:
             SetBkColor(reinterpret_cast<HDC>(wp), background_);
             return reinterpret_cast<LRESULT>(brush_);
         case WM_DESTROY:
-            KillTimer(window(), 1); life_->owner = nullptr;
+            KillTimer(window(), 1); KillTimer(window(), 2); life_->owner = nullptr;
             if (job_) job_->aborter.set();
             holder_.release(); return 0;
         }
@@ -138,12 +135,20 @@ protected:
     }
 private:
     void initialize() {
-        INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_TREEVIEW_CLASSES};
+        INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TREEVIEW_CLASSES};
         InitCommonControlsEx(&controls);
-        profiles_ = control(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, id_profiles);
-        account_ = control(L"BUTTON", L"Account...", WS_TABSTOP, id_account);
+        filter_ = control(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, id_filter, WS_EX_CLIENTEDGE);
+        SendMessageW(filter_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Filter"));
+        SendMessageW(filter_, EM_SETLIMITTEXT, 1024, 0);
+        group_ = control(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP, id_group);
+        for (const auto* label : {L"By track", L"By artist / album", L"By album", L"By year"})
+            SendMessageW(group_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        SendMessageW(group_, CB_SETCURSEL, 0, 0);
         refresh_ = control(L"BUTTON", L"Refresh", WS_TABSTOP, id_refresh);
         more_ = control(L"BUTTON", L"Load More", WS_TABSTOP, id_more);
+        tree_ = control(WC_TREEVIEWW, L"", TVS_HASBUTTONS | TVS_LINESATROOT | TVS_HASLINES | TVS_SHOWSELALWAYS |
+            WS_TABSTOP, id_tree, WS_EX_CLIENTEDGE);
+        SetWindowSubclass(tree_, child_procedure, 2, reinterpret_cast<DWORD_PTR>(this));
         if (search_) {
             query_ = control(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, id_query, WS_EX_CLIENTEDGE);
             SendMessageW(query_, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Search tracks"));
@@ -153,8 +158,6 @@ private:
             current_.kind = ViewKind::Search; current_.name = u8"Search";
             restore_query();
         } else {
-            tree_ = control(WC_TREEVIEWW, L"", TVS_HASBUTTONS | TVS_LINESATROOT | TVS_HASLINES | TVS_SHOWSELALWAYS |
-                WS_TABSTOP, id_tree, WS_EX_CLIENTEDGE);
             creating_tree_ = true;
             for (auto view : {View{ViewKind::Favorites, 0, u8"Favorite Tracks"}, View{ViewKind::Playlists, 0, u8"Playlists"},
                 View{ViewKind::Albums, 0, u8"Favorite Albums"}, View{ViewKind::Artists, 0, u8"Followed Artists"},
@@ -164,20 +167,10 @@ private:
             TreeView_SelectItem(tree_, current_.item);
             creating_tree_ = false;
         }
-        list_ = control(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SHOWSELALWAYS | WS_TABSTOP, id_tracks, WS_EX_CLIENTEDGE);
-        ListView_SetExtendedListViewStyle(list_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-        const wchar_t* names[] = {L"#", L"Title", L"Artist", L"Album", L"Duration"};
-        int widths[] = {40, 220, 150, 180, 80};
-        for (int i = 0; i < 5; ++i) {
-            LVCOLUMNW column{}; column.mask = LVCF_TEXT | LVCF_WIDTH;
-            column.pszText = const_cast<wchar_t*>(names[i]); column.cx = scale(widths[i]);
-            ListView_InsertColumn(list_, i, &column);
-        }
-        SetWindowSubclass(list_, child_procedure, 2, reinterpret_cast<DWORD_PTR>(this));
         status_ = control(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0);
         dark_.SetDark2(callback_);
         dark_.AddDialog(window());
-        revision_ = Sessions::get().revision(); refill_profiles(); apply_theme(); layout();
+        revision_ = Sessions::get().revision(); tree_ready_ = true; apply_theme(); layout();
         SetTimer(window(), 1, 500, nullptr);
         if (search_) status(u8"Ready");
         else refresh(false);
@@ -187,26 +180,10 @@ private:
         std::u8string query(static_cast<const char8_t*>(config_->get_data()), config_->get_data_size());
         SetWindowTextW(query_, wide_from_utf8(query).c_str());
     }
-    void refill_profiles() {
-        SendMessageW(profiles_, CB_RESETCONTENT, 0, 0);
-        auto selected = Sessions::get().selected();
-        auto profiles = Sessions::get().profiles();
-        int index = -1;
-        for (size_t i = 0; i < profiles.size(); ++i) {
-            auto label = wide_from_utf8(profiles[i].name);
-            SendMessageW(profiles_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-            if (selected.key == profiles[i].key) index = static_cast<int>(i);
-        }
-        if (profiles.empty()) {
-            SendMessageW(profiles_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"No Deezer account"));
-            index = 0;
-        }
-        SendMessageW(profiles_, CB_SETCURSEL, index, 0);
-    }
     void reset_view() {
         if (job_) job_->aborter.set();
-        tracks_.clear(); handles_.remove_all(); holder_.release();
-        ListView_DeleteAllItems(list_); EnableWindow(more_, FALSE);
+        tracks_.clear(); handles_.remove_all(); holder_.release(); result_status_.clear();
+        clear_results(); EnableWindow(more_, FALSE);
         if (!search_) {
             creating_tree_ = true;
             for (const auto& root : views_) {
@@ -238,9 +215,12 @@ private:
             if (query != search_text_) append = false;
             search_text_ = query;
         }
+        if (!append) {
+            clear_results(); tracks_.clear(); handles_.remove_all(); result_status_.clear();
+        }
         auto profile = Sessions::get().selected();
         if (!search_ && profile.arl.empty()) {
-            status(u8"Account required. Open Deezer account preferences.");
+            status(u8"No Deezer account selected in Preferences.");
             EnableWindow(more_, FALSE); return;
         }
         job_ = std::make_shared<Job>(); auto job = job_;
@@ -291,7 +271,7 @@ private:
                     TrackList page;
                     try {
                         switch (view.kind) {
-                        case ViewKind::Favorites: page = api.favorite_tracks(100, static_cast<int>(offset)); break;
+                         case ViewKind::Favorites: page = api.all_favorite_tracks(); break;
                         case ViewKind::Playlist: page = api.playlist_tracks(view.id, 100, static_cast<int>(offset)); break;
                         case ViewKind::Album: page = api.album_tracks(view.id, 100, static_cast<int>(offset)); break;
                         case ViewKind::Artist: page = api.artist_top_tracks(view.id, 100); break;
@@ -300,14 +280,16 @@ private:
                         case ViewKind::Search: page = api.search_tracks(query, 100, static_cast<int>(offset)); break;
                         default: break;
                         }
-                        result->more = page.size() == 100 && (view.kind == ViewKind::Favorites ||
-                            view.kind == ViewKind::Playlist || view.kind == ViewKind::Album || view.kind == ViewKind::Search);
+                         result->more = page.size() == 100 && (view.kind == ViewKind::Playlist ||
+                             view.kind == ViewKind::Album || view.kind == ViewKind::Search);
                         result->offset = offset + page.size();
                         result->tracks = previous;
                         // Keep playlist duplicates: repeated entries are intentional playlist positions.
                         result->tracks.insert(result->tracks.end(), page.begin(), page.end());
                         aborter.check(); Cache::get().put_view(scope, key, result->tracks);
-                        for (auto& t : result->tracks) if (auto richer = Cache::get().track(t.id)) t = std::move(*richer);
+                         for (auto& t : result->tracks) if (auto richer = Cache::get().track(t.id)) {
+                             richer->added_at = t.added_at; richer->position = t.position; t = std::move(*richer);
+                         }
                     } catch (const exception_aborted&) { throw; }
                     catch (const std::exception& e) {
                         auto cached = Cache::get().view(scope, key);
@@ -334,26 +316,7 @@ private:
         tracks_ = std::move(result.tracks); handles_ = result.native.handles; next_offset_ = result.offset;
         if (result.native.hints.is_valid()) result.native.hints->on_done();
         holder_.release();
-        ListView_DeleteAllItems(list_);
-        const auto style = GetWindowLongPtrW(list_, GWL_STYLE);
-        if (style & LVS_OWNERDATA) SetWindowLongPtrW(list_, GWL_STYLE, style & ~static_cast<LONG_PTR>(LVS_OWNERDATA));
-        for (size_t row = 0; row < tracks_.size(); ++row) {
-            const auto& track = tracks_[row];
-            std::wstring number = std::to_wstring(row + 1);
-            LVITEMW item{}; item.mask = LVIF_TEXT | LVIF_PARAM; item.iItem = ListView_GetItemCount(list_);
-            item.lParam = static_cast<LPARAM>(row); item.pszText = number.data();
-            const int inserted = ListView_InsertItem(list_, &item);
-            if (inserted < 0) throw exception_io_data("Cannot display Deezer tracks");
-            auto set_cell = [&](int column, std::wstring value) {
-                ListView_SetItemText(list_, inserted, column, value.data());
-            };
-            set_cell(1, wide_from_utf8(track.title));
-            set_cell(2, wide_from_utf8(track.artist));
-            set_cell(3, wide_from_utf8(track.album));
-            const auto seconds = track.duration_ms / 1000;
-            set_cell(4, std::to_wstring(seconds / 60) + L":" + (seconds % 60 < 10 ? L"0" : L"") + std::to_wstring(seconds % 60));
-        }
-        InvalidateRect(list_, nullptr, TRUE);
+        clear_results();
         EnableWindow(more_, result.more);
         if (is_collection(view.kind)) {
             creating_tree_ = true;
@@ -379,45 +342,113 @@ private:
             TreeView_Expand(tree_, view.item, TVE_EXPAND);
             creating_tree_ = false;
         }
-        if (!result.failure.empty()) {
-            status((result.cached ? u8"Cached results. " : u8"") + narrow_to_utf8(result.failure.c_str()));
-            return;
-        }
         auto count = is_collection(view.kind) ? result.collections.size() : tracks_.size();
-        status(utf8_from_int64(static_cast<int64_t>(count)) + (is_collection(view.kind) ? u8" collections" : u8" tracks"));
-        if ((view.kind == ViewKind::Flow || view.kind == ViewKind::Mix) && handles_.get_count()) {
-            auto name = view.kind == ViewKind::Flow ? "Deezer / Flow" : "Deezer / Mix / " + bytes(view.name);
-            send_to_playlist(name.c_str(), handles_, true, false);
+        result_status_ = result.failure.empty() ? utf8_from_int64(static_cast<int64_t>(count)) +
+            (is_collection(view.kind) ? u8" collections" : u8" tracks") :
+            (result.cached ? u8"Cached results. " : u8"") + narrow_to_utf8(result.failure.c_str());
+        rebuild_results();
+    }
+    void clear_results() {
+        if (!results_root_) return;
+        const bool was_creating = creating_tree_;
+        creating_tree_ = true;
+        TreeView_DeleteItem(tree_, results_root_);
+        results_root_ = nullptr;
+        rows_.clear();
+        creating_tree_ = was_creating;
+    }
+    HTREEITEM add_result(HTREEITEM parent, const std::u8string& label) {
+        auto wide = wide_from_utf8(label);
+        TVINSERTSTRUCTW item{};
+        item.hParent = parent; item.hInsertAfter = TVI_LAST;
+        item.item.mask = TVIF_TEXT; item.item.pszText = wide.data();
+        auto node = TreeView_InsertItem(tree_, &item);
+        if (!node) throw exception_io_data("Cannot display Deezer results");
+        return node;
+    }
+    void rebuild_results() {
+        if (!tree_ready_) return;
+        auto query = bytes(utf8_from_wide(text(filter_)));
+        const auto count = handles_.get_count();
+        std::unique_ptr<bool[]> matches;
+        if (!query.empty() && count) {
+            matches = std::make_unique<bool[]>(count);
+            search_filter_manager::get()->create(query.c_str())->test_multi(handles_, matches.get());
         }
+        clear_results();
+        status(result_status_);
+        if (is_collection(current_.kind) || (!count && result_status_.empty())) return;
+        creating_tree_ = true;
+        SendMessageW(tree_, WM_SETREDRAW, FALSE, 0);
+        auto finish = [&] {
+            creating_tree_ = false;
+            SendMessageW(tree_, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(tree_, nullptr, TRUE);
+        };
+        try {
+            results_root_ = add_result(current_.item ? current_.item : TVI_ROOT,
+                current_.kind == ViewKind::Favorites ? u8"All Tracks (Newest Added First)" : u8"All Tracks");
+            auto& all = rows_[results_root_];
+            const auto grouping = SendMessageW(group_, CB_GETCURSEL, 0, 0);
+            std::map<HTREEITEM, std::map<std::u8string, HTREEITEM>> groups;
+            auto group = [&](HTREEITEM parent, const std::u8string& label, size_t index) {
+                auto& node = groups[parent][label];
+                if (!node) node = add_result(parent, label);
+                rows_[node].push_back(index);
+                return node;
+            };
+            for (size_t i = 0; i < count; ++i) {
+                if (matches && !matches[i]) continue;
+                all.push_back(i);
+                auto parent = results_root_;
+                const auto& track = tracks_[i];
+                if (grouping == 1) parent = group(parent, track.artist.empty() ? u8"Unknown Artist" : track.artist, i);
+                if (grouping == 1 || grouping == 2) parent = group(parent, track.album.empty() ? u8"Unknown Album" : track.album, i);
+                if (grouping == 3) parent = group(parent, track.release_date.size() < 4 ? u8"Unknown Year" : track.release_date.substr(0, 4), i);
+                auto label = track.title.empty() ? utf8_from_int64(track.id) : track.title;
+                if (grouping != 1 && !track.artist.empty()) label += u8" - " + track.artist;
+                rows_[add_result(parent, label)].push_back(i);
+            }
+            if (current_.item) TreeView_Expand(tree_, current_.item, TVE_EXPAND);
+            TreeView_Expand(tree_, results_root_, TVE_EXPAND);
+            TreeView_SelectItem(tree_, results_root_);
+            if (matches) status(utf8_from_int64(all.size()) + u8" matching tracks");
+        } catch (...) { finish(); throw; }
+        finish();
+        selection_changed(true);
     }
     metadb_handle_list selected() const {
         metadb_handle_list result;
-        int index = -1;
-        while ((index = ListView_GetNextItem(list_, index, LVNI_SELECTED)) >= 0)
-            if (static_cast<t_size>(index) < handles_.get_count()) result.add_item(handles_[index]);
+        auto found = rows_.find(TreeView_GetSelection(tree_));
+        if (found != rows_.end()) for (auto index : found->second) result.add_item(handles_[index]);
         return result;
     }
-    void selection_changed() {
-        if (GetFocus() != list_) return;
-        if (holder_.is_empty()) holder_ = ui_selection_manager::get()->acquire();
-        holder_->set_selection_ex(selected(), contextmenu_item::caller_media_library_viewer);
+    void selection_changed(bool update_playlist) {
+        auto items = selected();
+        const bool focused = GetFocus() == tree_ || GetFocus() == filter_ || GetFocus() == group_;
+        if (GetFocus() == tree_) {
+            if (holder_.is_empty()) holder_ = ui_selection_manager::get()->acquire();
+            holder_->set_selection_ex(items, contextmenu_item::caller_media_library_viewer);
+        }
+        if (update_playlist && focused && rows_.contains(TreeView_GetSelection(tree_)))
+            send_to_playlist(selection_playlist, items, true, false);
     }
     void play_selection() {
         auto items = selected();
         if (!items.get_count()) return;
-        send_to_playlist("Deezer / Selection", items, true, true);
+        send_to_playlist(selection_playlist, items, true, true);
     }
     void context_menu(POINT point) {
         service_ptr_t<ui_element_instance> guard = this;
         auto items = selected();
         if (!items.get_count()) return;
-        if (point.x == -1 && point.y == -1) { point = {scale(30), scale(30)}; ClientToScreen(list_, &point); }
+        if (point.x == -1 && point.y == -1) { point = {scale(30), scale(30)}; ClientToScreen(tree_, &point); }
         HMENU menu = CreatePopupMenu();
         auto manager = contextmenu_manager::g_create();
         manager->init_context_ex(items, contextmenu_manager::flag_view_full, contextmenu_item::caller_media_library_viewer);
         AppendMenuW(menu, MF_STRING, 1, L"Play");
         AppendMenuW(menu, MF_STRING, 2, L"Add to Active Playlist");
-        AppendMenuW(menu, MF_STRING, 3, L"Send to Deezer Playlist");
+        AppendMenuW(menu, MF_STRING, 3, L"Send to Library Viewer Selection");
         AppendMenuW(menu, MF_STRING | (items.get_count() == 1 ? 0 : MF_GRAYED), 4, L"Create Track Mix");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         manager->win32_build_menu(menu, 1000, 30000);
@@ -425,14 +456,14 @@ private:
         DestroyMenu(menu);
         if (command == 1) play_selection();
         else if (command == 2) send_to_playlist(nullptr, items, false, false);
-        else if (command == 3) send_to_playlist("Deezer / Selection", items, true, false);
+        else if (command == 3) send_to_playlist(selection_playlist, items, true, false);
         else if (command == 4) create_mix();
         else if (command >= 1000) manager->execute_by_id(command - 1000);
     }
     void create_mix() {
-        int index = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
-        if (index < 0 || index >= static_cast<int>(tracks_.size())) return;
-        auto track = tracks_[index];
+        auto found = rows_.find(TreeView_GetSelection(tree_));
+        if (found == rows_.end() || found->second.size() != 1) return;
+        auto track = tracks_[found->second.front()];
         auto profile = Sessions::get().selected();
         if (profile.arl.empty()) { status(u8"A Deezer account is required for track mixes."); return; }
         View mix{ViewKind::Mix, track.id, track.artist + u8" - " + track.title};
@@ -461,14 +492,18 @@ private:
         });
     }
     LRESULT notification(NMHDR* header) {
-        if (header->hwndFrom == tree_ && header->code == TVN_SELCHANGEDW && !creating_tree_) {
+        if (header->hwndFrom != tree_ || creating_tree_) return 0;
+        if (header->code == TVN_SELCHANGEDW) {
             auto change = reinterpret_cast<NMTREEVIEWW*>(header);
-            if (change->itemNew.lParam) { current_ = *reinterpret_cast<View*>(change->itemNew.lParam); refresh(false); }
+            if (change->itemNew.lParam) {
+                auto view = *reinterpret_cast<View*>(change->itemNew.lParam);
+                if (view.item != current_.item || !results_root_) { current_ = std::move(view); refresh(false); }
+            }
+            selection_changed(true);
         }
-        if (header->hwndFrom != list_) return 0;
-        if (header->code == LVN_ITEMCHANGED || header->code == LVN_ODSTATECHANGED) selection_changed();
         else if (header->code == NM_DBLCLK) play_selection();
-        else if (header->code == LVN_BEGINDRAG) {
+        else if (header->code == TVN_BEGINDRAGW) {
+            TreeView_SelectItem(tree_, reinterpret_cast<NMTREEVIEWW*>(header)->itemNew.hItem);
             service_ptr_t<ui_element_instance> guard = this;
             auto items = selected();
             if (items.get_count()) {
@@ -484,59 +519,54 @@ private:
         auto self = reinterpret_cast<TrackPanel*>(data);
         service_ptr_t<ui_element_instance> guard = self;
         try {
-            if (hwnd == self->list_) {
-                if (message == WM_SETFOCUS) self->selection_changed();
+            if (hwnd == self->tree_) {
+                if (message == WM_SETFOCUS) self->selection_changed(true);
                 if (message == WM_KILLFOCUS) self->holder_.release();
                 if (message == WM_KEYDOWN) {
                     if (wp == VK_RETURN) { self->play_selection(); return 0; }
                     if (wp == 'A' && GetKeyState(VK_CONTROL) < 0) {
-                        ListView_SetItemState(hwnd, -1, LVIS_SELECTED, LVIS_SELECTED); self->selection_changed(); return 0;
+                        if (self->results_root_) TreeView_SelectItem(hwnd, self->results_root_);
+                        return 0;
                     }
                     if (wp == 'C' && GetKeyState(VK_CONTROL) < 0) {
                         auto object = ole_interaction::get()->create_dataobject(self->selected()); OleSetClipboard(object.get_ptr()); return 0;
                     }
                 }
             } else if (message == WM_KEYDOWN && wp == VK_RETURN) { self->refresh(false); return 0; }
-            if (message == WM_NCDESTROY) RemoveWindowSubclass(hwnd, child_procedure, hwnd == self->list_ ? 2 : 1);
+            if (message == WM_NCDESTROY) RemoveWindowSubclass(hwnd, child_procedure, hwnd == self->tree_ ? 2 : 1);
         } catch (const std::exception& e) { self->error(e.what()); return 0; }
         return DefSubclassProc(hwnd, message, wp, lp);
     }
     void apply_theme() {
-        if (!list_) return;
+        if (!tree_) return;
         dark_.SetDark2(callback_);
         foreground_ = callback_->query_std_color(ui_color_text); background_ = callback_->query_std_color(ui_color_background);
         if (brush_) DeleteObject(brush_); brush_ = CreateSolidBrush(background_);
-        ListView_SetBkColor(list_, background_); ListView_SetTextBkColor(list_, background_); ListView_SetTextColor(list_, foreground_);
-        if (tree_) { TreeView_SetBkColor(tree_, background_); TreeView_SetTextColor(tree_, foreground_); }
+        TreeView_SetBkColor(tree_, background_); TreeView_SetTextColor(tree_, foreground_);
         HFONT font = callback_->query_font_ex(ui_font_lists);
-        for (auto hwnd : {list_, tree_, profiles_, account_, query_, search_button_, refresh_, more_, status_})
+        for (auto hwnd : {tree_, filter_, group_, query_, search_button_, refresh_, more_, status_})
             if (hwnd && font) SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
         InvalidateRect(window(), nullptr, TRUE);
     }
     void layout() {
-        if (!list_) return;
+        if (!tree_ready_) return;
         RECT rc; GetClientRect(window(), &rc);
         const int gap = scale(6), row = scale(24), button = scale(78);
-        move(profiles_, gap, gap, std::max(scale(60), static_cast<int>(rc.right) - button * 2 - gap * 4), scale(220));
-        move(refresh_, rc.right - button * 2 - gap * 2, gap, button, row);
-        move(account_, rc.right - button - gap, gap, button, row);
+        const int group_width = scale(122);
+        move(filter_, gap, gap, rc.right - group_width - button - gap * 4, row);
+        move(group_, rc.right - button - group_width - gap * 2, gap, group_width, scale(150));
+        move(refresh_, rc.right - button - gap, gap, button, row);
         int top = row + gap * 2;
         if (search_) {
             move(query_, gap, top, rc.right - button - gap * 3, row);
             move(search_button_, rc.right - button - gap, top, button, row);
             top += row + gap;
         }
-        int list_x = gap, list_width = rc.right - gap * 2, list_height = rc.bottom - top - row - gap * 2;
-        if (tree_) {
-            const int tree_width = std::min(scale(185), static_cast<int>(rc.right) / 3);
-            move(tree_, gap, top, tree_width, list_height);
-            list_x += tree_width + gap; list_width -= tree_width + gap;
-        }
-        move(list_, list_x, top, list_width, list_height);
+        move(tree_, gap, top, rc.right - gap * 2, rc.bottom - top - row - gap * 2);
         move(status_, gap, rc.bottom - row - gap, rc.right - scale(100) - gap * 3, row);
         move(more_, rc.right - scale(100) - gap, rc.bottom - row - gap, scale(100), row);
     }
-    bool search_ = false, creating_tree_ = false;
+    bool search_ = false, creating_tree_ = false, tree_ready_ = false;
     ui_element_config::ptr config_;
     ui_element_instance_callback::ptr callback_;
     fb2k::CCoreDarkModeHooks dark_{false};
@@ -545,6 +575,9 @@ private:
     std::vector<std::unique_ptr<View>> views_;
     View current_;
     std::u8string search_text_;
+    std::u8string result_status_;
+    HTREEITEM results_root_ = nullptr;
+    std::map<HTREEITEM, std::vector<size_t>> rows_;
     uint64_t revision_ = 0;
     size_t next_offset_ = 0;
     TrackList tracks_;
@@ -552,7 +585,7 @@ private:
     ui_selection_holder::ptr holder_;
     HBRUSH brush_ = nullptr;
     COLORREF foreground_ = 0, background_ = RGB(255,255,255);
-    HWND profiles_{}, account_{}, query_{}, search_button_{}, refresh_{}, more_{}, tree_{}, list_{}, status_{};
+    HWND filter_{}, group_{}, query_{}, search_button_{}, refresh_{}, more_{}, tree_{}, status_{};
 };
 
 template<bool Search>

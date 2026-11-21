@@ -236,10 +236,13 @@ void parser_tests() {
     require(gateway_track.id == 789 && gateway_track.duration_ms == 123000, "Gateway string IDs or duration not parsed");
     require(gateway_track.title == u8"Title (Live)" && gateway_track.track_no == 2, "Gateway metadata parsing failed");
     require(gateway_track.cover_url.find(u8"picturehash") != std::u8string::npos, "Gateway artwork URL was lost");
+    require(cover_url({{"cover_xl", ""}, {"cover", "https://example.test/fallback.jpg"}}) ==
+        u8"https://example.test/fallback.jpg", "Empty preferred artwork hid a usable fallback URL");
     auto tracks = tracks_from_payload({{"results", {{"SONGS", {{"data", json::array({
-        {{"SNG_ID", "789"}, {"SNG_TITLE", "Title"}}, {{"track", {{"id", 123}, {"title", "Song"}}}}, {{"title", "Missing ID"}}
+        {{"SNG_ID", "789"}, {"SNG_TITLE", "Title"}}, {{"DATE_ADD", "20"}, {"track", {{"id", 123}, {"title", "Song"}}}}, {{"title", "Missing ID"}}
     })}}}}}});
     require(tracks.size() == 2, "Nested gateway payload or missing-ID filtering failed");
+    require(tracks[1].added_at == 20, "Wrapped track lost its membership timestamp");
     require(track_id_from_path("deezer://track/123") == 123, "Valid track path was rejected");
     for (auto path : {"deezer://track/-1", "deezer://track/0", "deezer://track/1/extra", "deezer://track/123?secret",
         "deezer://track/99999999999999999999", "file://123"})
@@ -298,23 +301,26 @@ void storage_tests(const std::filesystem::path& directory) {
     require(sessions.selected().arl.empty() && sessions.profiles().empty(), "Session removal failed");
 }
 
-void list_view_tests() {
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES};
-    require(InitCommonControlsEx(&controls) != FALSE, "List-view initialization failed");
+void tree_view_tests() {
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TREEVIEW_CLASSES};
+    require(InitCommonControlsEx(&controls) != FALSE, "Tree-view initialization failed");
     HWND parent = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPED, 0, 0, 500, 400, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-    require(parent != nullptr, "List-view test parent creation failed");
-    HWND list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SHOWSELALWAYS | WS_TABSTOP,
+    require(parent != nullptr, "Tree-view test parent creation failed");
+    HWND tree = CreateWindowExW(WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_HASLINES | TVS_HASBUTTONS | WS_TABSTOP,
         0, 0, 500, 400, parent, reinterpret_cast<HMENU>(207), GetModuleHandleW(nullptr), nullptr);
-    require(list != nullptr, "List-view test control creation failed");
-    for (int column = 0; column < 5; ++column) {
-        LVCOLUMNW definition{}; definition.mask = LVCF_TEXT | LVCF_WIDTH; definition.cx = 100;
-        definition.pszText = const_cast<wchar_t*>(L"Column");
-        require(ListView_InsertColumn(list, column, &definition) == column, "List-view column insertion failed");
-    }
-    std::wstring title = L"1";
-    LVITEMW item{}; item.mask = LVIF_TEXT; item.pszText = title.data();
-    const int row = ListView_InsertItem(list, &item);
-    require(row == 0 && ListView_GetItemCount(list) == 1, "List-view row insertion failed");
+    require(tree != nullptr, "Tree-view test control creation failed");
+    auto insert = [&](HTREEITEM parent, std::wstring title) {
+        TVINSERTSTRUCTW item{};
+        item.hParent = parent; item.hInsertAfter = TVI_LAST;
+        item.item.mask = TVIF_TEXT; item.item.pszText = title.data();
+        return TreeView_InsertItem(tree, &item);
+    };
+    const auto group = insert(TVI_ROOT, L"Album");
+    require(group != nullptr, "Tree-view group insertion failed");
+    const auto track = insert(group, L"Track");
+    require(track && TreeView_GetParent(tree, track) == group, "Tree-view track insertion failed");
+    TreeView_SelectItem(tree, track);
+    require(TreeView_GetSelection(tree) == track, "Tree-view track selection failed");
     DestroyWindow(parent);
 }
 
@@ -330,6 +336,16 @@ void api_tests() {
         api.bodies[1].at("playlist_id") == 456 && api.bodies[1].at("start") == 100 &&
         api.bodies[1].at("nb") == 100, "Favorites page model/pagination is wrong");
     require(favorites.size() == 1 && favorites[0].id == 12, "Gateway results were not unwrapped");
+    auto page = [](json rows) { return json{{"results", {{"SONGS", {{"data", std::move(rows)}}}}}}; };
+    FixtureApi all;
+    all.set_arl(u8"fixture");
+    all.responses = {session(), page(json::array({{{"SNG_ID", "12"}, {"DATE_ADD", 10}},
+        {{"SNG_ID", "13"}, {"DATE_ADD", "20"}}, {{"SNG_ID", "0"}}})), page(json::array({{{"SNG_ID", "14"}, {"DATE_ADD", 30}},
+        {{"SNG_ID", "15"}}})), page(json::array())};
+    const auto sorted = all.all_favorite_tracks();
+    require(sorted.size() == 4 && sorted[0].id == 14 && sorted[1].id == 13 && sorted[2].id == 12 && sorted[3].id == 15,
+        "Favorites were not fully fetched and sorted by most recently added");
+    require(all.bodies[2].at("start") == 3 && all.bodies[3].at("start") == 5, "Favorites paging did not advance by the raw row count");
     api.set_arl(std::u8string(192, u8'b')); api.responses = {session()};
     api.get_user();
     require(api.paths.back().find(L"deezer.getUserData") != std::wstring::npos, "Profile switch reused another account session");
@@ -423,16 +439,37 @@ int wmain(int argc, wchar_t** argv) {
         g_foobar2000_api = &host;
         require(argc >= 2 && argc <= 4, "Pass an isolated test data directory and optional live-test flags");
         foodeez::Cache::initialize(argv[1]);
-        crypto_tests(); parser_tests(); storage_tests(argv[1]); list_view_tests(); api_tests();
-        int panels = 0, input = 0, art = 0, preferences = 0;
+        crypto_tests(); parser_tests(); storage_tests(argv[1]); tree_view_tests(); api_tests();
+        int panels = 0, input = 0, art = 0, art_fallback = 0, preferences = 0;
+        album_art_extractor::ptr artwork_extractor;
         for (auto factory = service_factory_base::__internal__list; factory; factory = factory->__internal__next) {
             auto guid = factory->get_class_guid();
             if (guid == ui_element::class_guid) ++panels;
             if (guid == input_entry::class_guid) ++input;
-            if (guid == album_art_extractor::class_guid) ++art;
+            if (guid == album_art_fallback::class_guid) ++art_fallback;
+            if (guid == album_art_extractor::class_guid) {
+                ++art;
+                using namespace foodeez;
+                constexpr auto path = "deezer://track/42";
+                constexpr auto url = "https://example.test/fixture-art.jpg";
+                Cache::get().put_tracks({parse_track_json({{"id", 42}, {"album", {{"cover", url}}}})});
+                const std::vector<uint8_t> image{0xff, 0xd8, 0xff, 0xd9};
+                Cache::get().put_image(url, image);
+                service_ptr_t<service_base> instance;
+                factory->instance_create(instance);
+                require(artwork_extractor &= instance, "Artwork extractor does not expose its service interface");
+                require(artwork_extractor->is_our_path(path, ""), "Artwork extractor did not claim a Deezer track");
+                album_art_extractor_instance_v2::ptr artwork;
+                require(artwork &= artwork_extractor->open(nullptr, path, fb2k::noAbort), "Artwork extractor does not expose image paths");
+                const auto data = artwork->query(album_art_ids::cover_front, fb2k::noAbort);
+                require(data->get_size() == image.size() && std::memcmp(data->get_ptr(), image.data(), image.size()) == 0,
+                    "Cover did not round trip through the Deezer extractor");
+                const auto paths = artwork->query_paths(album_art_ids::cover_front, fb2k::noAbort);
+                require(paths->get_count() == 1 && std::string_view(paths->get_path(0)) == url, "Cover path was not reported");
+            }
             if (guid == preferences_page::class_guid) ++preferences;
         }
-        require(panels == 2 && input == 1 && art == 1 && preferences == 1, "Native services were not registered");
+        require(panels == 2 && input == 1 && art == 1 && art_fallback == 1 && preferences == 1, "Native services were not registered");
         if (argc == 3 && std::wstring_view(argv[2]) == L"--live-search" ||
             argc == 4 && std::wstring_view(argv[2]) == L"--live-search") {
             foodeez::DeezerApi api;
@@ -440,6 +477,10 @@ int wmain(int argc, wchar_t** argv) {
             require(!tracks.empty() && tracks.front().id > 0 && !tracks.front().title.empty(),
                 "Live public search returned no usable metadata");
             std::cout << "PASS: live public Deezer search returned " << tracks.size() << " tracks\n";
+            const auto artwork = artwork_extractor->open(nullptr, tracks.front().path, fb2k::noAbort);
+            const auto cover = artwork->query(album_art_ids::cover_front, fb2k::noAbort);
+            require(cover->get_size() > 4, "Live Deezer extractor returned no cover image");
+            std::cout << "PASS: Deezer artwork extractor downloaded a live cover\n";
         }
         const bool liveAccount = argc == 3 && std::wstring_view(argv[2]) == L"--live-account" ||
             argc == 4 && std::wstring_view(argv[3]) == L"--live-account";
@@ -452,6 +493,8 @@ int wmain(int argc, wchar_t** argv) {
             require(foodeez::json_int(user, "USER_ID") > 0, "Live session returned no user");
             auto favoriteTracks = api.favorite_tracks(10, 0);
             require(!favoriteTracks.empty(), "Live favorite tracks returned no usable tracks");
+            require(std::any_of(favoriteTracks.begin(), favoriteTracks.end(), [](const auto& track) { return track.added_at > 0; }),
+                "Live favorites returned no usable membership timestamps");
             auto playlists = api.favorite_playlists(10, 0);
             require(!playlists.empty(), "Live playlist collection returned no playlists");
             auto playlist_id = foodeez::json_int(playlists.front(), "PLAYLIST_ID",

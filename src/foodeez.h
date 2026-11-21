@@ -74,6 +74,7 @@ std::u8string json_text(const json& value, std::string_view name);
 int64_t json_int(const json& value, std::string_view name, int64_t fallback = 0);
 std::u8string cover_url(const json& album);
 Track parse_track_json(const json& value, std::u8string view_key = {}, int32_t position = 0, int64_t added_at = 0);
+const json* track_rows(const json& payload);
 TrackList tracks_from_payload(const json& value);
 std::string bytes(std::u8string_view text);
 int64_t track_id_from_path(const char* path);

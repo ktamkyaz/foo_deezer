@@ -22,11 +22,24 @@ NativeTracks prepare_tracks(const TrackList& tracks, abort_callback& aborter) {
     return result;
 }
 
-void send_to_playlist(const char* name, metadb_handle_list_cref handles, bool replace, bool play) {
-    if (handles.get_count() == 0) return;
+void send_to_playlist(const char* name, metadb_handle_list_cref handles, bool replace, bool play, bool activate) {
     auto manager = playlist_manager::get();
-    const t_size playlist = name ? manager->find_or_create_playlist(name) : manager->get_active_playlist();
+    t_size playlist;
+    if (!handles.get_count()) {
+        if (!replace || !name) return;
+        playlist = manager->find_playlist(name);
+        if (playlist == pfc::infinite_size) return;
+    } else playlist = name ? manager->find_or_create_playlist(name) : manager->get_active_playlist();
     if (playlist == pfc::infinite_size) throw exception_io_data("No target playlist is available");
+    if (replace && manager->playlist_get_item_count(playlist) == handles.get_count()) {
+        size_t i = 0;
+        while (i < handles.get_count() && manager->playlist_get_item_handle(playlist, i) == handles[i]) ++i;
+        if (i == handles.get_count()) {
+            if (activate) manager->set_active_playlist(playlist);
+            if (play && i) manager->playlist_execute_default_action(playlist, 0);
+            return;
+        }
+    }
     t_size playing = pfc::infinite_size;
     t_size playing_item = pfc::infinite_size;
     if (replace && manager->get_playing_item_location(&playing, &playing_item) && playing == playlist)
@@ -37,10 +50,12 @@ void send_to_playlist(const char* name, metadb_handle_list_cref handles, bool re
     if (replace && !manager->playlist_remove_items(playlist, bit_array_true()))
         throw exception_io_data("Cannot replace the target playlist");
     t_size start = manager->playlist_get_item_count(playlist);
-    auto inserted = manager->playlist_insert_items(playlist, pfc::infinite_size, handles, bit_array_true());
-    if (inserted != start) throw exception_io_data("Cannot insert Deezer tracks into the target playlist");
-    manager->set_active_playlist(playlist);
-    if (play) manager->playlist_execute_default_action(playlist, start);
+    if (handles.get_count()) {
+        auto inserted = manager->playlist_insert_items(playlist, pfc::infinite_size, handles, bit_array_true());
+        if (inserted != start) throw exception_io_data("Cannot insert Deezer tracks into the target playlist");
+    }
+    if (activate) manager->set_active_playlist(playlist);
+    if (play && handles.get_count()) manager->playlist_execute_default_action(playlist, start);
 }
 
 namespace {
@@ -104,20 +119,49 @@ private:
 };
 static input_singletrack_factory_t<DeezerInput> input_factory;
 
-class DeezerArtwork : public album_art_extractor_instance {
+class DeezerArtwork : public album_art_extractor_instance_v2 {
 public:
     explicit DeezerArtwork(Track track) : track_(std::move(track)) {}
     album_art_data::ptr query(const GUID& what, abort_callback& aborter) override {
-        auto url = what == album_art_ids::cover_front ? track_.cover_url :
-            what == album_art_ids::artist ? track_.artist_picture : std::u8string{};
-        if (url.empty()) throw exception_album_art_not_found();
         DeezerApi api(aborter);
-        auto data = api.download_image(url);
+        const auto& url = image_url(what, aborter);
+        std::vector<uint8_t> data;
+        try { data = api.download_image(url); }
+        catch (const exception_io_data&) {
+            const auto previous = url;
+            refresh(aborter);
+            const auto& replacement = image_url(what, aborter);
+            if (replacement == previous) throw;
+            data = api.download_image(replacement);
+        }
         if (data.empty()) throw exception_album_art_not_found();
         return album_art_data_impl::g_create(data.data(), data.size());
     }
+    album_art_path_list::ptr query_paths(const GUID& what, abort_callback& aborter) override {
+        const auto url = bytes(image_url(what, aborter));
+        return new service_impl_t<album_art_path_list_impl>(url.c_str());
+    }
 private:
+    void refresh(abort_callback& aborter) {
+        if (refreshed_) return;
+        refreshed_ = true;
+        auto fresh = DeezerApi(aborter).track(track_.id);
+        if (fresh.id != track_.id) return;
+        Cache::get().put_tracks({fresh});
+        if (!fresh.cover_url.empty()) track_.cover_url = std::move(fresh.cover_url);
+        if (!fresh.artist_picture.empty()) track_.artist_picture = std::move(fresh.artist_picture);
+    }
+    const std::u8string& image_url(const GUID& what, abort_callback& aborter) {
+        aborter.check();
+        if (what != album_art_ids::cover_front && what != album_art_ids::artist)
+            throw exception_album_art_not_found();
+        const auto& url = what == album_art_ids::cover_front ? track_.cover_url : track_.artist_picture;
+        if (url.empty()) refresh(aborter);
+        if (url.empty()) throw exception_album_art_not_found();
+        return url;
+    }
     Track track_;
+    bool refreshed_ = false;
 };
 class DeezerArtworkEntry : public album_art_extractor_v2 {
 public:
@@ -130,6 +174,23 @@ public:
     }
 };
 static service_factory_single_t<DeezerArtworkEntry> artwork_factory;
+
+class DeezerArtworkFallback : public album_art_fallback {
+public:
+    album_art_extractor_instance_v2::ptr open(metadb_handle_list_cref items,
+        const pfc::list_base_const_t<GUID>& ids, abort_callback& aborter) override {
+        bool supported = false;
+        for (size_t i = 0; i < ids.get_count(); ++i)
+            supported |= ids[i] == album_art_ids::cover_front || ids[i] == album_art_ids::artist;
+        if (supported && items.get_count()) {
+            aborter.check();
+            const auto id = track_id_from_path(items[0]->get_path());
+            if (id) return new service_impl_t<DeezerArtwork>(load_track(id, aborter));
+        }
+        return nullptr;
+    }
+};
+static service_factory_single_t<DeezerArtworkFallback> artwork_fallback_factory;
 
 class DeezerFile : public file_v2 {
 public:

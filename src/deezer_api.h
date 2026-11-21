@@ -18,6 +18,7 @@ public:
     json get_user();
 
     TrackList favorite_tracks(int32_t limit = 100, int32_t offset = 0);
+    TrackList all_favorite_tracks();
     TrackList playlist_tracks(int64_t playlist_id, int32_t limit = 100, int32_t offset = 0);
     TrackList album_tracks(int64_t album_id, int32_t limit = 100, int32_t offset = 0);
     TrackList artist_top_tracks(int64_t artist_id, int32_t limit = 50);

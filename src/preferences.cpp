@@ -46,6 +46,7 @@ protected:
     LRESULT message(UINT message, WPARAM wp, LPARAM lp) override {
         switch (message) {
         case WM_CREATE:
+            profile_label_ = control(L"STATIC", L"Active account", 0, 0);
             combo_ = control(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, id_profiles);
             add_ = control(L"BUTTON", L"Add", WS_TABSTOP, id_add);
             remove_ = control(L"BUTTON", L"Remove", WS_TABSTOP, id_remove);
@@ -155,7 +156,9 @@ private:
         if (!combo_) return;
         RECT rc; GetClientRect(window(), &rc);
         const int gap = scale(8), height = scale(24), width = rc.right - gap * 2, button = scale(68);
-        move(combo_, gap, gap, width - button * 2 - gap * 2, scale(200));
+        const int profile_label_width = scale(90);
+        move(profile_label_, gap, gap, profile_label_width, height);
+        move(combo_, gap + profile_label_width, gap, width - profile_label_width - button * 2 - gap * 2, scale(200));
         move(add_, rc.right - gap * 2 - button * 2, gap, button, height);
         move(remove_, rc.right - gap - button, gap, button, height);
         move(name_label_, gap, gap * 2 + height, scale(48), height);
@@ -173,7 +176,7 @@ private:
     std::string selected_key_;
     int index_ = -1;
     bool editing_ = false, changed_ = false, busy_ = false;
-    HWND combo_{}, add_{}, remove_{}, name_label_{}, name_{}, arl_label_{}, arl_{}, test_{}, status_{};
+    HWND profile_label_{}, combo_{}, add_{}, remove_{}, name_label_{}, name_{}, arl_label_{}, arl_{}, test_{}, status_{};
 };
 
 class AccountPage : public preferences_page_v3 {
