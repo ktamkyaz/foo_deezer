@@ -379,7 +379,9 @@ void refill_radio() {
     if (playing != playlists->find_playlist(deezer_flow_playlist) &&
         (!playlists->playlist_get_property_int(playing, guid_mix_seed, mix_seed) || mix_seed <= 0)) return;
     const auto current = playlists->playlist_get_item_handle(playing, item);
-    const auto refill_seed = mix_seed && current.is_valid() ? track_id_from_path(current->get_path()) : 0;
+    const auto current_id = current.is_valid() ? track_id_from_path(current->get_path()) : 0;
+    if (!current_id) return;
+    const auto refill_seed = mix_seed ? current_id : 0;
     const auto profile = Sessions::get().selected();
     if (profile.arl.empty()) return;
     const auto guid = playlists->playlist_get_guid(playing);
@@ -403,7 +405,10 @@ void refill_radio() {
                     t_size playing, item;
                     if (flow == pfc::infinite_size || playback_control::get()->get_stop_after_current() ||
                         !playlists->get_playing_item_location(&playing, &item) || playing != flow ||
+                        item >= playlists->playlist_get_item_count(flow) ||
                         (playlists->playlist_lock_get_filter_mask(flow) & playlist_lock::filter_add)) return;
+                    const auto current = playlists->playlist_get_item_handle(flow, item);
+                    if (!current.is_valid() || !track_id_from_path(current->get_path())) return;
                     int64_t current_seed = 0;
                     if (mix_seed ? !playlists->playlist_get_property_int(flow, guid_mix_seed, current_seed) || current_seed != mix_seed
                                  : flow != playlists->find_playlist(deezer_flow_playlist)) return;
@@ -428,10 +433,15 @@ class DeezerPrefetch : public play_callback_static {
 public:
     unsigned get_flags() override { return flag_on_playback_new_track | flag_on_playback_stop | flag_on_playback_time; }
     void on_playback_new_track(metadb_handle_ptr track) override {
-        finish_listen(false);
-        cancel();
+        const auto id = track.is_valid() ? track_id_from_path(track->get_path()) : 0;
+        if (playing_deezer_) {
+            finish_listen(false);
+            cancel();
+        }
+        playing_deezer_ = id != 0;
+        if (!playing_deezer_) return;
         try {
-            if (listening_reports_enabled() && track_id_from_path(track->get_path())) {
+            if (listening_reports_enabled()) {
                 const auto profile = Sessions::get().selected();
                 const auto playlists = playlist_manager_v5::get();
                 size_t playing, item;
@@ -439,13 +449,13 @@ public:
                 const bool radio = playlists->get_playing_item_location(&playing, &item) &&
                     (playing == playlists->find_playlist(deezer_flow_playlist) ||
                     (playlists->playlist_get_property_int(playing, guid_mix_seed, seed) && seed > 0));
-                if (!profile.arl.empty()) listen_ = {track_id_from_path(track->get_path()), profile.key,
+                if (!profile.arl.empty()) listen_ = {id, profile.key,
                     static_cast<int64_t>(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())),
                     track->get_length(), 0.0, 0.0, radio};
             }
             refill_radio();
         } catch (const std::exception&) { }
-        if (track_id_from_path(track->get_path())) prefetch_next();
+        prefetch_next();
     }
     static void prefetch_next() {
         try {
@@ -464,8 +474,9 @@ public:
                 next = playlists->playlist_get_item_handle(playlist, item + 1);
             }
             const auto id = next.is_valid() ? track_id_from_path(next->get_path()) : 0;
+            if (!id) return;
             const auto profile = Sessions::get().selected();
-            if (!id || profile.arl.empty()) return;
+            if (profile.arl.empty()) return;
             auto task = std::make_shared<Prefetch>();
             task->id = id; task->profile = profile.key;
             {
@@ -498,8 +509,12 @@ public:
         } catch (const std::exception&) { }
     }
     void on_playback_stop(playback_control::t_stop_reason reason) override {
+        if (!playing_deezer_) return;
         finish_listen(reason == playback_control::stop_reason_eof);
-        if (reason != playback_control::stop_reason_starting_another) cancel();
+        if (reason != playback_control::stop_reason_starting_another) {
+            playing_deezer_ = false;
+            cancel();
+        }
     }
     void on_playback_starting(playback_control::t_track_command, bool) override {}
     void on_playback_seek(double position) override { listen_.position = position; }
@@ -508,6 +523,7 @@ public:
     void on_playback_dynamic_info(const file_info&) override {}
     void on_playback_dynamic_info_track(const file_info&) override {}
     void on_playback_time(double position) override {
+        if (!playing_deezer_) return;
         try {
             if (listen_.id) {
                 if (!listening_reports_enabled() || Sessions::get().selected().key != listen_.profile) listen_ = {};
@@ -518,12 +534,12 @@ public:
                 }
             }
             refill_radio();
-            metadb_handle_ptr current;
-            if (playback_control::get()->get_now_playing(current) && track_id_from_path(current->get_path())) prefetch_next();
+            prefetch_next();
         } catch (const std::exception&) { }
     }
     void on_volume_change(float) override {}
 private:
+    bool playing_deezer_ = false;
     struct Listen {
         int64_t id = 0;
         std::string profile;
@@ -696,23 +712,6 @@ public:
 };
 static service_factory_single_t<DeezerArtworkEntry> artwork_factory;
 
-class DeezerArtworkFallback : public album_art_fallback {
-public:
-    album_art_extractor_instance_v2::ptr open(metadb_handle_list_cref items,
-        const pfc::list_base_const_t<GUID>& ids, abort_callback& aborter) override {
-        bool supported = false;
-        for (size_t i = 0; i < ids.get_count(); ++i)
-            supported |= ids[i] == album_art_ids::cover_front || ids[i] == album_art_ids::artist;
-        if (supported && items.get_count()) {
-            aborter.check();
-            const auto id = track_id_from_path(items[0]->get_path());
-            if (id) return new service_impl_t<DeezerArtwork>(load_track(id, aborter));
-        }
-        return nullptr;
-    }
-};
-static service_factory_single_t<DeezerArtworkFallback> artwork_fallback_factory;
-
 class DeezerFile : public file_v2 {
 public:
     explicit DeezerFile(const char* path) : path_(path ? path : "") {}
@@ -741,7 +740,7 @@ private:
 
 class DeezerFilesystem : public filesystem {
 public:
-    bool is_our_path(const char* path) override { return path && std::string_view(path).starts_with(kTrackScheme); }
+    bool is_our_path(const char* path) override { return track_id_from_path(path) > 0; }
     bool get_canonical_path(const char* path, pfc::string_base& out) override {
         auto id = track_id_from_path(path);
         if (!id) return false;

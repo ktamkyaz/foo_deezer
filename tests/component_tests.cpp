@@ -530,17 +530,36 @@ int wmain(int argc, wchar_t** argv) {
         require(argc >= 2 && argc <= 4, "Pass an isolated test data directory and optional live-test flags");
         foodeez::Cache::initialize(argv[1]);
         crypto_tests(); parser_tests(); storage_tests(argv[1]); tree_view_tests(); api_tests();
-        int panels = 0, input = 0, art = 0, art_fallback = 0, preferences = 0;
+        int panels = 0, input = 0, art = 0, filesystems = 0, preferences = 0;
+        constexpr auto path = "deezer://track/42";
+        constexpr auto local_path = "file://C:\\Music\\track.flac";
+        constexpr auto malformed_path = "deezer://track/42.flac";
         album_art_extractor::ptr artwork_extractor;
         for (auto factory = service_factory_base::__internal__list; factory; factory = factory->__internal__next) {
             auto guid = factory->get_class_guid();
             if (guid == ui_element::class_guid) ++panels;
-            if (guid == input_entry::class_guid) ++input;
-            if (guid == album_art_fallback::class_guid) ++art_fallback;
+            require(guid != album_art_fallback::class_guid, "Deezer registered a global artwork fallback");
+            if (guid == input_entry::class_guid) {
+                ++input;
+                service_ptr_t<service_base> instance;
+                factory->instance_create(instance);
+                input_entry::ptr entry;
+                require(entry &= instance, "Deezer input does not expose its service interface");
+                require(entry->is_our_path(path, "") && !entry->is_our_path(local_path, "flac") &&
+                    !entry->is_our_path(malformed_path, "flac"), "Deezer input claimed a non-Deezer path or rejected a Deezer track");
+            }
+            if (guid == filesystem::class_guid) {
+                ++filesystems;
+                service_ptr_t<service_base> instance;
+                factory->instance_create(instance);
+                filesystem::ptr fs;
+                require(fs &= instance, "Deezer filesystem does not expose its service interface");
+                require(fs->is_our_path(path) && !fs->is_our_path(local_path) && !fs->is_our_path(malformed_path),
+                    "Deezer filesystem claimed a non-Deezer path or rejected a Deezer track");
+            }
             if (guid == album_art_extractor::class_guid) {
                 ++art;
                 using namespace foodeez;
-                constexpr auto path = "deezer://track/42";
                 constexpr auto url = "https://example.test/fixture-art.jpg";
                 Cache::get().put_tracks({parse_track_json({{"id", 42}, {"album", {{"cover", url}}}})});
                 const std::vector<uint8_t> image{0xff, 0xd8, 0xff, 0xd9};
@@ -549,6 +568,8 @@ int wmain(int argc, wchar_t** argv) {
                 factory->instance_create(instance);
                 require(artwork_extractor &= instance, "Artwork extractor does not expose its service interface");
                 require(artwork_extractor->is_our_path(path, ""), "Artwork extractor did not claim a Deezer track");
+                require(!artwork_extractor->is_our_path(local_path, "flac") && !artwork_extractor->is_our_path(malformed_path, "flac"),
+                    "Deezer artwork extractor claimed a non-Deezer path");
                 album_art_extractor_instance_v2::ptr artwork;
                 require(artwork &= artwork_extractor->open(nullptr, path, fb2k::noAbort), "Artwork extractor does not expose image paths");
                 const auto data = artwork->query(album_art_ids::cover_front, fb2k::noAbort);
@@ -559,7 +580,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             if (guid == preferences_page::class_guid) ++preferences;
         }
-        require(panels == 2 && input == 1 && art == 1 && art_fallback == 1 && preferences == 1, "Native services were not registered");
+        require(panels == 2 && input == 1 && art == 1 && filesystems == 1 && preferences == 1, "Native services were not registered");
         if (argc == 3 && std::wstring_view(argv[2]) == L"--live-search" ||
             argc == 4 && std::wstring_view(argv[2]) == L"--live-search") {
             foodeez::DeezerApi api;
