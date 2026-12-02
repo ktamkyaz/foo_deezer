@@ -3,7 +3,7 @@
 #include "storage.h"
 #include "native_services.h"
 
-DECLARE_COMPONENT_VERSION("Deezer", "0.2.1", "Native Deezer Library and Search for foobar2000. \n\n https://github.com/ktamkyaz/foo_deezer MIT");
+DECLARE_COMPONENT_VERSION("Deezer", "0.2.2", "Native Deezer Library and Search for foobar2000. \n\n https://github.com/ktamkyaz/foo_deezer MIT");
 VALIDATE_COMPONENT_FILENAME("foo_deezer.dll");
 
 namespace foodeez {
