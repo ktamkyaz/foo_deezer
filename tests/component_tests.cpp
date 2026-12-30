@@ -12,6 +12,7 @@
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 int assertions = 0;
@@ -521,6 +522,33 @@ void api_tests() {
     require(std::string(PlaybackProvider::get().resolve({12}, flac, fb2k::noAbort).media_url) == "https://example.test/full.flac",
         "Full FLAC provider response was rejected");
 }
+
+void artwork_download_tests() {
+    using namespace std::literals;
+    class ArtworkApi : public foodeez::DeezerApi {
+    public:
+        std::u8string body;
+    protected:
+        Response request(const wchar_t*, const wchar_t*, const wchar_t*, const std::u8string&,
+            const std::vector<std::pair<std::u8string, std::u8string>>&, abort_callback&) override {
+            return {200, std::exchange(body, {}), {}};
+        }
+    } api;
+    constexpr auto url = u8"https://example.test/webp-served-as-jpg.jpg";
+    api.body = u8"RIFF\x0c\0\0\0WAVEfmt \0\0\0\0"sv;
+    rejects([&] { api.download_image(url); }, "Non-image RIFF response was accepted as artwork");
+
+    const auto download_and_reopen = [&](const char8_t* image_url, std::string_view payload, const char* message) {
+        api.body.assign(reinterpret_cast<const char8_t*>(payload.data()), payload.size());
+        const std::vector<uint8_t> expected(payload.begin(), payload.end());
+        require(api.download_image(image_url) == expected, message);
+        require(api.download_image(image_url) == expected, "Downloaded artwork was not cached");
+    };
+    download_and_reopen(url, "RIFF\x1a\0\0\0WEBPVP8L\x0d\0\0\0\x2f\0\0\0\x10\x07\x10\x11\x11\x88\x88\xfe\x07\0"sv,
+        "WebP from a JPEG artwork URL was rejected or modified");
+    download_and_reopen(u8"https://example.test/artwork.jpg", "\xff\xd8\xff\xd9"sv, "JPEG artwork was rejected or modified");
+    download_and_reopen(u8"https://example.test/artwork.png", "\x89PNG\r\n\x1a\n"sv, "PNG artwork was rejected or modified");
+}
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -530,15 +558,25 @@ int wmain(int argc, wchar_t** argv) {
         require(argc >= 2 && argc <= 4, "Pass an isolated test data directory and optional live-test flags");
         foodeez::Cache::initialize(argv[1]);
         crypto_tests(); parser_tests(); storage_tests(argv[1]); tree_view_tests(); api_tests();
+        artwork_download_tests();
         int panels = 0, input = 0, art = 0, filesystems = 0, preferences = 0;
         constexpr auto path = "deezer://track/42";
         constexpr auto local_path = "file://C:\\Music\\track.flac";
         constexpr auto malformed_path = "deezer://track/42.flac";
         album_art_extractor::ptr artwork_extractor;
+        bool artwork_fallback_declined_empty_group = false;
         for (auto factory = service_factory_base::__internal__list; factory; factory = factory->__internal__next) {
             auto guid = factory->get_class_guid();
             if (guid == ui_element::class_guid) ++panels;
-            require(guid != album_art_fallback::class_guid, "Deezer registered a global artwork fallback");
+            if (guid == album_art_fallback::class_guid) {
+                service_ptr_t<service_base> instance;
+                factory->instance_create(instance);
+                album_art_fallback::ptr fallback;
+                require(fallback &= instance, "Artwork fallback does not expose its service interface");
+                try {
+                    fallback->open(metadb_handle_list{}, pfc::list_single(album_art_ids::cover_front), fb2k::noAbort);
+                } catch (const exception_album_art_not_found&) { artwork_fallback_declined_empty_group = true; }
+            }
             if (guid == input_entry::class_guid) {
                 ++input;
                 service_ptr_t<service_base> instance;
@@ -581,6 +619,7 @@ int wmain(int argc, wchar_t** argv) {
             if (guid == preferences_page::class_guid) ++preferences;
         }
         require(panels == 2 && input == 1 && art == 1 && filesystems == 1 && preferences == 1, "Native services were not registered");
+        require(artwork_fallback_declined_empty_group, "Artwork fallback did not decline an empty track group");
         if (argc == 3 && std::wstring_view(argv[2]) == L"--live-search" ||
             argc == 4 && std::wstring_view(argv[2]) == L"--live-search") {
             foodeez::DeezerApi api;

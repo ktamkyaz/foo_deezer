@@ -234,7 +234,8 @@ json DeezerApi::post_json(const wchar_t* host, const wchar_t* path, const json& 
 std::vector<uint8_t> DeezerApi::fetch_cover(int64_t album_id, const std::u8string& url) {
     (void)album_id;
     if (url.empty()) return {};
-    auto cached = Cache::get().image(bytes(url));
+    const auto key = bytes(url);
+    auto cached = Cache::get().image(key);
     if (!cached.empty()) return cached;
     URL_COMPONENTSW parts{};
     parts.dwStructSize = sizeof(parts);
@@ -248,12 +249,16 @@ std::vector<uint8_t> DeezerApi::fetch_cover(int64_t album_id, const std::u8strin
         throw exception_io_data("Artwork URL must use HTTPS");
     std::wstring path(parts.lpszUrlPath ? parts.lpszUrlPath : L"/", parts.dwUrlPathLength);
     if (parts.dwExtraInfoLength) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-    auto response = request(host.c_str(), path.c_str(), L"GET", {}, {}, aborter_);
-    std::vector<uint8_t> data(response.body.begin(), response.body.end());
-    const bool jpeg = data.size() >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff;
-    const bool png = data.size() >= 8 && memcmp(data.data(), "\x89PNG\r\n\x1a\n", 8) == 0;
-    if (!jpeg && !png) throw exception_io_data("Deezer did not return supported artwork");
-    Cache::get().put_image(bytes(url), data);
+    const auto response = request(host.c_str(), path.c_str(), L"GET", {},
+        {{u8"Accept", u8"image/jpeg, image/png, image/webp"}}, aborter_);
+    const std::u8string_view image = response.body;
+    const bool jpeg = image.size() >= 3 && image[0] == 0xff && image[1] == 0xd8 && image[2] == 0xff;
+    const bool png = image.size() >= 8 && std::memcmp(image.data(), "\x89PNG\r\n\x1a\n", 8) == 0;
+    const bool webp = image.size() >= 20 && image.starts_with(u8"RIFF") &&
+        image.substr(8).starts_with(u8"WEBPVP8") && std::u8string_view(u8" LX").find(image[15]) != std::u8string_view::npos;
+    if (!jpeg && !png && !webp) throw exception_io_data("Deezer did not return supported artwork");
+    std::vector<uint8_t> data(image.begin(), image.end());
+    Cache::get().put_image(key, data);
     return data;
 }
 

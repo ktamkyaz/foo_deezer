@@ -577,9 +577,7 @@ static play_callback_static_factory_t<DeezerPrefetch> prefetch_factory;
 Track load_track(int64_t id, abort_callback& aborter) {
     aborter.check();
     if (auto cached = Cache::get().track(id)) return *cached;
-    DeezerApi api(aborter);
-    api.set_arl(Sessions::get().selected().arl);
-    auto track = api.track(id);
+    auto track = DeezerApi(aborter).track(id);
     if (track.id != id) throw exception_io_data("Deezer returned an invalid track");
     Cache::get().put_tracks({track});
     return track;
@@ -700,17 +698,39 @@ private:
     Track track_;
     bool refreshed_ = false;
 };
+
+album_art_extractor_instance_v2::ptr open_deezer_artwork(const char* path, abort_callback& aborter) {
+    const auto id = track_id_from_path(path);
+    if (!id) throw exception_album_art_not_found();
+    return new service_impl_t<DeezerArtwork>(load_track(id, aborter));
+}
+
 class DeezerArtworkEntry : public album_art_extractor_v2 {
 public:
     bool is_our_path(const char* path, const char*) override { return track_id_from_path(path) > 0; }
     GUID get_guid() override { return guid_input; }
     album_art_extractor_instance::ptr open(file::ptr, const char* path, abort_callback& aborter) override {
-        auto id = track_id_from_path(path);
-        if (!id) throw exception_album_art_not_found();
-        return new service_impl_t<DeezerArtwork>(load_track(id, aborter));
+        return open_deezer_artwork(path, aborter);
     }
 };
 static service_factory_single_t<DeezerArtworkEntry> artwork_factory;
+
+// The artwork manager skips embedded extraction for remote tracks.
+class DeezerArtworkFallback : public album_art_fallback {
+public:
+    album_art_extractor_instance_v2::ptr open(metadb_handle_list_cref items,
+        const pfc::list_base_const_t<GUID>& ids, abort_callback& aborter) override {
+        if (items.get_count() && items[0].is_valid()) {
+            for (size_t i = 0; i < ids.get_count(); ++i) {
+                if (ids[i] == album_art_ids::cover_front || ids[i] == album_art_ids::artist)
+                    return open_deezer_artwork(items[0]->get_path(), aborter);
+            }
+        }
+        // The manager expects a not-found exception, not an empty extractor.
+        throw exception_album_art_not_found();
+    }
+};
+static service_factory_single_t<DeezerArtworkFallback> artwork_fallback_factory;
 
 class DeezerFile : public file_v2 {
 public:
