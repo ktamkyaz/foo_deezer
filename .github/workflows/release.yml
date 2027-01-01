@@ -1,0 +1,77 @@
+name: Release foo_deezer
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check version and extract release notes
+        id: version
+        run: ./.github/scripts/release-info.ps1 -Ref $env:GITHUB_REF
+      - name: Restore verified build dependencies
+        run: ./.github/scripts/restore.ps1
+      - name: Build x64 component
+        run: ./build.ps1
+      - name: Verify installable package
+        run: |
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path out/foo_deezer.fb2k-component))
+          try {
+            if ($archive.Entries.Count -ne 1 -or $archive.Entries[0].FullName -cne 'x64/foo_deezer.dll') {
+              throw 'Unexpected component package layout'
+            }
+            $packed = Get-FileHash -InputStream $archive.Entries[0].Open()
+            if ($packed.Hash -ne (Get-FileHash out/x64/Release/foo_deezer.dll).Hash) {
+              throw 'Packaged DLL does not match the build'
+            }
+          } finally { $archive.Dispose() }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: component
+          path: |
+            out/foo_deezer.fb2k-component
+            out/release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: release-${{ needs.build.outputs.tag }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: component
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$refs"; then
+            sha=$(gh api "repos/$GH_REPO/commits/tags/$TAG" --jq .sha)
+            [[ "$sha" == "$GITHUB_SHA" ]] || { echo "Tag $TAG points to a different commit"; exit 1; }
+          elif [[ "$GITHUB_REF" != refs/heads/master ]]; then
+            echo "Tag $TAG was removed"
+            exit 1
+          fi
+          gh release create "$TAG" foo_deezer.fb2k-component \
+            --target "$GITHUB_SHA" --title "foo_deezer $TAG" --notes-file release-notes.md
