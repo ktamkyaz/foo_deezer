@@ -1,4 +1,5 @@
 #include "playback.h"
+#include "storage.h"
 
 namespace foodeez {
 namespace {
@@ -16,6 +17,14 @@ public:
         auto song = api.gateway(u8"song.getData", {{"sng_id", request.track_id}});
         auto token = json_text(song, "TRACK_TOKEN");
         if (token.empty()) throw exception_io_data("Deezer did not return a track token");
+        // song.getData can contain credits omitted from search and playlist rows.
+        // Persist only parsed track fields, never the gateway response or token.
+        try {
+            auto details = parse_track_json(song);
+            if (details.id == request.track_id) Cache::get().put_tracks({details});
+        } catch (const std::exception&) {
+            // Metadata caching is optional for playback.
+        }
         // media.deezer.com returns HTTP 403 unless the web player's format list is requested.
         // Accounts on this plan return Blowfish stripe encrypted FLAC; the native input
         // decrypts it, so both ciphers are accepted as long as the format is FLAC.

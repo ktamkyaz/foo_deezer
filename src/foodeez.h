@@ -14,6 +14,7 @@
 
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,6 +35,9 @@ struct Track {
     int64_t artist_id = 0;
     std::u8string title;
     std::u8string artist;
+    std::u8string artists;
+    std::map<std::string, std::string> credits;
+    const std::u8string& display_artist() const { return artists.empty() ? artist : artists; }
     std::u8string album;
     std::u8string album_artist;
     std::u8string cover_url;
@@ -42,7 +46,7 @@ struct Track {
     std::u8string isrc;
     int64_t duration_ms = 0;
     int32_t track_no = 0;
-    int64_t disc_number = 1;
+    int64_t disc_number = 0;
     int32_t bitrate = 0;
     int32_t sample_rate = 0;
     int32_t bits_per_sample = 0;
@@ -73,6 +77,7 @@ std::u8string url_encode(std::u8string_view value);
 std::u8string json_text(const json& value, std::string_view name);
 int64_t json_int(const json& value, std::string_view name, int64_t fallback = 0);
 std::u8string cover_url(const json& album);
+void apply_album_metadata(Track& track, const json& album);
 Track parse_track_json(const json& value, std::u8string view_key = {}, int32_t position = 0, int64_t added_at = 0);
 const json* track_rows(const json& payload);
 TrackList tracks_from_payload(const json& value);

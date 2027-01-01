@@ -242,19 +242,50 @@ void save_selected_tracks(Profile profile, std::vector<int64_t> tracks, int64_t 
     });
 }
 
+void browse_track(int64_t id, SearchTarget target) {
+    fb2k::splitTask([id, target] {
+        try {
+            auto track = Cache::get().track(id).value_or(Track{});
+            auto has_target = [&] {
+                return target == SearchTarget::Album ? track.album_id > 0 || !track.album.empty()
+                                                      : track.artist_id > 0 || !track.artist.empty();
+            };
+            if (!has_target()) {
+                track = DeezerApi().track(id);
+                if (track.id != id) throw exception_io_data("Deezer returned an invalid track");
+                Cache::get().put_tracks({track});
+            }
+            if (!has_target())
+                throw exception_io_data("Deezer has no matching artist or album for this track.");
+            fb2k::inMainThread([track, target] {
+                try { open_in_search(track, target); }
+                catch (const std::exception& e) { popup_message::g_show(e.what(), "Deezer"); }
+            });
+        } catch (const std::exception& e) {
+            fb2k::inMainThread([message = std::string(e.what())] { popup_message::g_show(message.c_str(), "Deezer"); });
+        }
+    });
+}
+
 class DeezerContextMenu : public contextmenu_item_simple {
 public:
     GUID get_parent() override { return guid_deezer_menu; }
-    unsigned get_num_items() override { return 3; }
-    GUID get_item_guid(unsigned index) override { auto guid = guid_deezer_menu; guid.Data1 += index + 1; return guid; }
+    unsigned get_num_items() override { return 5; }
+    GUID get_item_guid(unsigned index) override {
+        auto guid = guid_deezer_menu;
+        guid.Data1 += index < 3 ? index + 1 : index + 3; // 0x...35 and 0x...36 are config IDs.
+        return guid;
+    }
     void get_item_name(unsigned index, pfc::string_base& out) override {
-        out = index == 2 ? "Track Mix" : index == 1 ? "Add to playlist" : "Save to favorites";
+        static constexpr const char* names[] = {"Save to favorites", "Add to playlist", "Track Mix",
+            "Open artist in Deezer Search", "Open album in Deezer Search"};
+        out = names[index];
     }
     bool get_item_description(unsigned index, pfc::string_base& out) override { get_item_name(index, out); return true; }
     bool context_get_display(unsigned index, metadb_handle_list_cref items, pfc::string_base& out,
         unsigned& flags, const GUID&) override {
-        if (!items.get_count() || Sessions::get().selected().key.empty()) return false;
-        if (index == 2 && items.get_count() != 1) return false;
+        if (!items.get_count() || (index < 3 && Sessions::get().selected().key.empty())) return false;
+        if (index >= 2 && items.get_count() != 1) return false;
         for (size_t i = 0; i < items.get_count(); ++i) if (!track_id_from_path(items[i]->get_path())) return false;
         flags = 0;
         get_item_name(index, out);
@@ -269,6 +300,13 @@ public:
         return true;
     }
     void context_command(unsigned index, metadb_handle_list_cref items, const GUID&) override {
+        if (index >= 3) {
+            if (items.get_count() == 1) {
+                const auto id = track_id_from_path(items[0]->get_path());
+                if (id) browse_track(id, index == 3 ? SearchTarget::Artist : SearchTarget::Album);
+            }
+            return;
+        }
         auto profile = Sessions::get().selected();
         if (profile.arl.empty()) return;
         std::vector<int64_t> tracks;
@@ -600,7 +638,11 @@ public:
                     upcoming.reset();
                 }
             }
-            if (!decoder_.is_valid()) decoder_ = open_track_decoder(id, profile, aborter);
+            if (!decoder_.is_valid()) {
+                decoder_ = open_track_decoder(id, profile, aborter);
+                // Prefetch resolves the song before load_track(), direct playback resolves it here.
+                if (auto enriched = Cache::get().track(id)) track_ = std::move(*enriched);
+            }
             decoder_->get_info(0, audio_info_, aborter);
             const char* codec = audio_info_.info_get("codec");
             if (!codec || stricmp_utf8(codec, "FLAC") != 0) throw exception_io_data("Deezer media decoder did not report FLAC");

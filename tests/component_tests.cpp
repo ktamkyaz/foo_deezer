@@ -4,6 +4,9 @@
 #include "playback.h"
 #include "deezer_crypto.h"
 #include "deezer_stream.h"
+#include "native_services.h"
+#include <CommCtrl.h>
+#include <SDK/contextmenu.h>
 #include <SDK/component.h>
 #include <SDK/file.h>
 #include <wincrypt.h>
@@ -261,6 +264,53 @@ void parser_tests() {
     require(info.get_length() == 125.0, "Native duration metadata failed");
 }
 
+void credit_tests() {
+    using namespace foodeez;
+    auto gateway = parse_track_json(json::parse(R"({
+        "SNG_ID":"555","ART_ID":"9","ART_NAME":"Lead","ALB_ID":"33","ALB_ARTIST":"Album Band",
+        "ARTISTS":[{"ART_NAME":"Lead"},{"ART_NAME":"Guest"}],
+        "SNG_CONTRIBUTORS":{"composer":["A","B","A"],"author":["Writer"],"featured_artist":["Guest","Other"]},
+        "PHYSICAL_RELEASE_DATE":"0000-00-00","DIGITAL_RELEASE_DATE":"2024-06-02","DISK_NUMBER":"2"
+    })"));
+    file_info_impl info;
+    track_to_info(json(gateway).get<Track>(), info);
+    auto tag = [&](const char* key) { return narrow_to_utf8(info.meta_get(key, 0)); };
+    require(tag("ARTIST") == u8"Lead, Guest, Other" && tag("ALBUM ARTIST") == u8"Album Band" &&
+        gateway.artist == u8"Lead" && gateway.artist_id == 9, "Artist credits changed the primary artist");
+    require(tag("COMPOSER") == u8"A, B" && tag("LYRICIST") == u8"Writer", "Missing or duplicate credits");
+    require(tag("YEAR") == u8"2024" && tag("DATE") == u8"2024-06-02", "Incorrect year or release date");
+    auto sparse = gateway;
+    sparse.album_artist.clear();
+    track_to_info(sparse, info);
+    require(tag("ALBUM ARTIST") == u8"Lead" && tag("ARTIST") == u8"Lead, Guest, Other" &&
+        sparse.album_artist.empty(), "Album artist fallback included guests or changed cached metadata");
+    apply_album_metadata(sparse, json::parse(R"({"artist":{"name":"Various Artists"},
+        "contributors":[{"name":"Guest","role":"Featured"}]})"));
+    track_to_info(sparse, info);
+    require(tag("ALBUM ARTIST") == u8"Various Artists", "Compilation credit did not replace the artist fallback");
+    auto nested = parse_track_json({{"album_artist", {{"name", "Album Group"}}}});
+    require(nested.album_artist == u8"Album Group", "Nested album artist was dropped");
+    auto catalog = parse_track_json(json::parse(R"({
+        "id":556,"artist":{"name":"Lead","id":9},
+        "contributors":[{"name":"Guest","role":"Featured"},{"name":"Writer","role":"Composer"}],
+        "album":{"artist":{"name":"Group"},"release_date":"2022-01-03","nb_tracks":11,
+            "label":"Example","genres":{"data":[{"name":"Electronic"},{"name":"Dance"}]}}
+    })"));
+    require(catalog.display_artist() == u8"Lead, Guest" && catalog.credits.at("COMPOSER") == "Writer" &&
+        catalog.album_artist == u8"Group", "Catalog roles were mixed together");
+    require(catalog.credits.at("GENRE") == "Electronic, Dance" && catalog.credits.at("TOTALTRACKS") == "11" &&
+        catalog.credits.at("LABEL") == "Example", "Missing album details");
+    auto& db = Cache::get();
+    db.put_json("album/33", {{"label", "Cached Label"}});
+    db.put_tracks({gateway});
+    db.put_tracks({parse_track_json({{"id", 555}, {"artist", {{"id", 9}, {"name", "Lead"}}}})});
+    auto cached = db.track(555);
+    require(cached && cached->credits.at("COMPOSER") == "A, B" && cached->credits.at("LABEL") == "Cached Label" &&
+        cached->display_artist() == gateway.display_artist() && cached->disc_number == 2, "Sparse rows erased credits");
+    auto old = json{{"id", 555}, {"artist", "Legacy"}}.get<Track>();
+    require(old.display_artist() == u8"Legacy" && old.credits.empty(), "Legacy metadata cache is incompatible");
+}
+
 void storage_tests(const std::filesystem::path& directory) {
     using namespace foodeez;
     std::filesystem::create_directories(directory);
@@ -345,6 +395,51 @@ void tree_view_tests() {
     require(track && TreeView_GetParent(tree, track) == group, "Tree-view track insertion failed");
     TreeView_SelectItem(tree, track);
     require(TreeView_GetSelection(tree) == track, "Tree-view track selection failed");
+    DestroyWindow(parent);
+}
+
+class TestPanelCallback : public ui_element_instance_callback {
+public:
+    bool dark = false, activated = false;
+    void on_min_max_info_change() override {}
+    void on_alt_pressed(bool) override {}
+    bool query_color(const GUID& id, t_ui_color& color) override {
+        if (id == ui_color_text) color = dark ? RGB(245,245,245) : RGB(10,10,10);
+        else if (id == ui_color_background) color = dark ? RGB(35,34,36) : RGB(255,255,255);
+        else if (id == ui_color_darkmode) color = dark ? 0 : RGB(255,255,255);
+        else return false;
+        return true;
+    }
+    bool request_activation(ui_element_instance::ptr) override { activated = true; return true; }
+    bool is_edit_mode_enabled() override { return false; }
+    void request_replace(ui_element_instance::ptr) override {}
+    t_ui_font query_font_ex(const GUID&) override { return (HFONT)GetStockObject(DEFAULT_GUI_FONT); }
+};
+
+void panel_tests(ui_element::ptr element) {
+    using namespace foodeez;
+    HWND parent = CreateWindowExW(0, L"STATIC", L"", WS_OVERLAPPED, 0, 0, 500, 400, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    require(parent != nullptr, "Could not create panel test window");
+    service_ptr_t<TestPanelCallback> cb = new service_impl_t<TestPanelCallback>();
+    auto panel = element->instantiate(parent, element->get_default_configuration(), cb);
+    HWND tree = FindWindowExW(panel->get_wnd(), nullptr, WC_TREEVIEWW, nullptr);
+    require(tree && !(GetWindowLongPtrW(tree, GWL_STYLE) & TVS_HASLINES), "Panel tree has legacy connector lines");
+    for (bool dark : {false, true, false}) {
+        cb->dark = dark;
+        panel->notify(ui_element_notify_colors_changed, 0, nullptr, 0);
+        require(TreeView_GetBkColor(tree) == cb->query_std_color(ui_color_background) &&
+            TreeView_GetTextColor(tree) == cb->query_std_color(ui_color_text), "Tree ignored host color change");
+    }
+    if (element->get_guid() == guid_search) {
+        Track track; track.artist = u8"Primary"; track.artist_id = 123; track.artists = u8"Primary, Guest";
+        open_in_search(track, SearchTarget::Artist);
+        auto root = TreeView_GetRoot(tree);
+        require(cb->activated && root && TreeView_GetChild(tree, root) && TreeView_GetCount(tree) == 3,
+            "Artist command did not activate Search with discography and top tracks");
+        auto config = panel->get_configuration();
+        require(std::string_view(static_cast<const char*>(config->get_data()), config->get_data_size()) == "Primary",
+            "Artist command used the full credits instead of the primary artist");
+    }
     DestroyWindow(parent);
 }
 
@@ -512,12 +607,16 @@ void api_tests() {
     require(formats.at(0).at("format") == "FLAC_24" && formats.at(1).at("format") == "FLAC",
         "Provider did not prefer Hi-Res with standard FLAC as fallback");
     FixtureApi encrypted; encrypted.set_arl(std::u8string(192, u8'a'));
-    encrypted.responses = {session(), {{"error", json::array()}, {"results", {{"TRACK_TOKEN", "fixture-track-token"}}}},
+    encrypted.responses = {session(), {{"error", json::array()}, {"results", {{"TRACK_TOKEN", "fixture-track-token"},
+        {"SNG_ID", "12"}, {"SNG_CONTRIBUTORS", {{"composer", json::array({"Songwriter"})}}}}}},
         json::parse(R"({"data":[{"media":[{"type":"FULL","format":"FLAC","cipher":{"type":"BF_CBC_STRIPE"},"sources":[{"url":"https://example.test/encrypted"}]}]}]})")};
     const auto encrypted_stream = PlaybackProvider::get().resolve({12}, encrypted, fb2k::noAbort);
     require(encrypted_stream.format == StreamFormat::Flac && encrypted_stream.encrypted &&
         std::string(encrypted_stream.media_url) == "https://example.test/encrypted",
         "Encrypted FLAC stream was not marked for decryption");
+    auto details = Cache::get().track(12);
+    require(details && details->credits.at("COMPOSER") == "Songwriter" && encrypted.paths.size() == 3 &&
+        json(*details).dump().find("fixture-track-token") == std::string::npos, "Playback enrichment added a request or stored a token");
     FixtureApi flac; flac.set_arl(std::u8string(192, u8'a'));
     flac.responses = {session(), {{"error", json::array()}, {"results", {{"TRACK_TOKEN", "fixture-track-token"}}}},
         json::parse(R"({"data":[{"media":[{"type":"FULL","format":"FLAC","cipher":{"type":"NONE"},"sources":[{"url":"https://example.test/full.flac"}]}]}]})")};
@@ -605,7 +704,7 @@ int wmain(int argc, wchar_t** argv) {
         require(argc >= 2 && argc <= 4, "Pass an isolated test data directory and optional live-test flags");
         foodeez::Cache::initialize(argv[1]);
         crypto_tests(); parser_tests(); storage_tests(argv[1]); tree_view_tests(); api_tests();
-        playback_info_tests();
+        credit_tests(); playback_info_tests();
         artwork_download_tests();
         int panels = 0, input = 0, art = 0, filesystems = 0, preferences = 0;
         constexpr auto path = "deezer://track/42";
@@ -615,7 +714,24 @@ int wmain(int argc, wchar_t** argv) {
         bool artwork_fallback_declined_empty_group = false;
         for (auto factory = service_factory_base::__internal__list; factory; factory = factory->__internal__next) {
             auto guid = factory->get_class_guid();
-            if (guid == ui_element::class_guid) ++panels;
+            if (guid == ui_element::class_guid) {
+                ++panels;
+                service_ptr instance;
+                factory->instance_create(instance);
+                ui_element::ptr element;
+                require(element &= instance, "Missing panel service");
+                panel_tests(element);
+            }
+            if (guid == contextmenu_item::class_guid) {
+                service_ptr instance;
+                factory->instance_create(instance);
+                contextmenu_item::ptr menu;
+                require((menu &= instance) && menu->get_num_items() == 5, "Missing Deezer commands");
+                pfc::string8 artist, album;
+                menu->get_item_name(3, artist); menu->get_item_name(4, album);
+                require(artist == "Open artist in Deezer Search" && album == "Open album in Deezer Search" &&
+                    menu->get_item_guid(3) != menu->get_item_guid(4), "Incorrect Search commands");
+            }
             if (guid == album_art_fallback::class_guid) {
                 service_ptr_t<service_base> instance;
                 factory->instance_create(instance);

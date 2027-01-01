@@ -155,9 +155,17 @@ std::optional<Track> Cache::track(int64_t id) {
 }
 void Cache::put_tracks_locked(const TrackList& tracks) {
     Statement insert(db_, "INSERT INTO tracks(id,payload) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload");
+    std::map<int64_t, std::optional<json>> albums;
     for (auto item : tracks) {
         if (item.id <= 0) continue;
         if (auto old = track(item.id)) {
+            if (item.title.empty()) item.title = old->title;
+            if (item.artist.empty()) item.artist = old->artist;
+            if (!item.artist_id) item.artist_id = old->artist_id;
+            if (item.artists.empty() && item.artist_id == old->artist_id) item.artists = old->artists;
+            item.credits.insert(old->credits.begin(), old->credits.end());
+            if (!item.disc_number) item.disc_number = old->disc_number;
+            if (!item.added_at) item.added_at = old->added_at;
             if (item.album.empty()) item.album = old->album;
             if (!item.album_id) item.album_id = old->album_id;
             if (item.album_artist.empty()) item.album_artist = old->album_artist;
@@ -172,6 +180,11 @@ void Cache::put_tracks_locked(const TrackList& tracks) {
             if (!item.bits_per_sample) item.bits_per_sample = old->bits_per_sample;
             if (!item.bitrate) item.bitrate = old->bitrate;
             if (item.gain == replaygain_info::gain_invalid) item.gain = old->gain;
+        }
+        if (item.album_id > 0 && (item.album_artist.empty() || item.release_date.empty() || !item.credits.contains("GENRE"))) {
+            auto [album, inserted] = albums.try_emplace(item.album_id);
+            if (inserted) album->second = get_json("album/" + std::to_string(item.album_id));
+            if (album->second) apply_album_metadata(item, *album->second);
         }
         sqlite3_reset(insert.value); sqlite3_clear_bindings(insert.value);
         sqlite3_bind_int64(insert.value, 1, item.id);

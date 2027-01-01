@@ -30,6 +30,8 @@ struct View {
     std::string key() const { return std::to_string(static_cast<int>(kind)) + "/" + std::to_string(id); }
 };
 struct PanelLife { class TrackPanel* owner = nullptr; };
+// UI elements and context commands run on the foobar2000 main thread.
+std::vector<std::weak_ptr<PanelLife>> search_panels;
 struct PageResult {
     TrackList tracks;
     NativeTracks native;
@@ -110,6 +112,32 @@ public:
         return ui_element_config::g_create(get_guid(), query.data(), query.size());
     }
     void set_default_focus() override { SetFocus(search_ ? query_ : tree_); }
+    bool show_release_or_artist(const Track& track, SearchTarget target) {
+        service_ptr_t<ui_element_instance> guard = this;
+        if (!IsWindowVisible(window()) && !callback_->request_activation(guard)) return false;
+        if (!life_->owner) return false;
+        const bool album = target == SearchTarget::Album;
+        const auto id = album ? track.album_id : track.artist_id;
+        auto name = album ? track.album : track.artist;
+        if (name.empty()) name = utf8_from_int64(id);
+        SendMessageW(search_type_, CB_SETCURSEL, album ? 3 : 1, 0);
+        SetWindowTextW(query_, wide_from_utf8(name).c_str());
+        SetWindowTextW(filter_, L"");
+        KillTimer(window(), 2);
+        holder_.release();
+        if (id <= 0) {
+            submit_search();
+        } else {
+            search_text_ = name;
+            reset_search_tree();
+            add_view(View{album ? ViewKind::Album : ViewKind::Artist, id, name}, TVI_ROOT);
+            current_ = *views_.front();
+            TreeView_SelectItem(tree_, current_.item);
+            refresh(false);
+        }
+        SetFocus(query_);
+        return true;
+    }
     ui_element_min_max_info get_min_max_info() override {
         ui_element_min_max_info info;
         info.m_min_width = scale(search_ ? 270 : 380); info.m_min_height = scale(180); return info;
@@ -160,6 +188,9 @@ protected:
             return reinterpret_cast<LRESULT>(brush_);
         case WM_DESTROY:
             KillTimer(window(), 1); KillTimer(window(), 2); life_->owner = nullptr;
+            if (search_) std::erase_if(search_panels, [](auto& weak) {
+                auto panel = weak.lock(); return !panel || !panel->owner;
+            });
             if (job_) job_->aborter.set();
             if (menu_job_) menu_job_->aborter.set();
             holder_.release(); return 0;
@@ -179,8 +210,9 @@ private:
         SendMessageW(group_, CB_SETCURSEL, 0, 0);
         refresh_ = control(L"BUTTON", L"Refresh", WS_TABSTOP, id_refresh);
         more_ = control(L"BUTTON", L"Load More", WS_TABSTOP, id_more);
-        tree_ = control(WC_TREEVIEWW, L"", TVS_HASBUTTONS | TVS_LINESATROOT | TVS_HASLINES | TVS_SHOWSELALWAYS |
-            WS_TABSTOP, id_tree, WS_EX_CLIENTEDGE);
+        tree_ = control(WC_TREEVIEWW, L"", TVS_HASBUTTONS | TVS_LINESATROOT | TVS_SHOWSELALWAYS |
+            WS_TABSTOP, id_tree);
+        TreeView_SetExtendedStyle(tree_, TVS_EX_DOUBLEBUFFER, TVS_EX_DOUBLEBUFFER);
         SetWindowSubclass(tree_, child_procedure, 2, reinterpret_cast<DWORD_PTR>(this));
         if (search_) {
             query_ = control(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, id_query, WS_EX_CLIENTEDGE);
@@ -206,10 +238,14 @@ private:
         }
         status_ = control(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 0);
         dark_.SetDark2(callback_);
-        dark_.AddDialog(window());
+        dark_.AddDialogWithControls(window());
         revision_ = Sessions::get().revision(); tree_ready_ = true; apply_theme(); layout();
         SetTimer(window(), 1, 500, nullptr);
-        if (search_) status(u8"Ready");
+        if (search_) {
+            std::erase_if(search_panels, [](auto& weak) { return weak.expired(); });
+            search_panels.push_back(life_);
+            status(u8"Ready");
+        }
         else refresh(false);
     }
     void restore_query() {
@@ -244,14 +280,17 @@ private:
         views_.push_back(std::move(node));
     }
     void status(const std::u8string& text) { SetWindowTextW(status_, wide_from_utf8(text).c_str()); }
+    void reset_search_tree() {
+        creating_tree_ = true;
+        clear_results(); TreeView_DeleteAllItems(tree_); views_.clear();
+        creating_tree_ = false;
+    }
     void submit_search() {
         auto query = utf8_from_wide(text(query_));
         if (query.empty()) { status(u8"Enter a search query."); return; }
         const auto type = SendMessageW(search_type_, CB_GETCURSEL, 0, 0);
         search_text_ = std::move(query);
-        creating_tree_ = true;
-        clear_results(); TreeView_DeleteAllItems(tree_); views_.clear();
-        creating_tree_ = false;
+        reset_search_tree();
         current_ = View{type >= 0 && type < 4 ? search_kinds[type] : ViewKind::Search, 0, u8"Search"};
         refresh(false);
     }
@@ -520,7 +559,7 @@ private:
                     const auto position = track.track_no > 0 ? track.track_no : static_cast<int64_t>(i + 1);
                     label = utf8_from_int64(std::max<int64_t>(1, track.disc_number)) + u8"." +
                         (position < 10 ? u8"0" : u8"") + utf8_from_int64(position) + u8" " + label;
-                } else if (!track.artist.empty()) label = track.artist + u8" - " + label;
+                } else if (!track.display_artist().empty()) label = track.display_artist() + u8" - " + label;
                 rows_[insert(parent, label)].push_back(i);
             }
             if (current_.item) TreeView_Expand(tree_, current_.item, TVE_EXPAND);
@@ -733,7 +772,7 @@ private:
         HFONT font = callback_->query_font_ex(ui_font_lists);
         for (auto hwnd : {tree_, filter_, group_, query_, search_type_, search_button_, refresh_, more_, status_})
             if (hwnd && font) SendMessageW(hwnd, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-        InvalidateRect(window(), nullptr, TRUE);
+        RedrawWindow(window(), nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
     }
     void layout() {
         if (!tree_ready_) return;
@@ -800,4 +839,26 @@ public:
 static service_factory_single_t<PanelEntry<false>> library_factory;
 static service_factory_single_t<PanelEntry<true>> search_factory;
 } // namespace
+
+void open_in_search(const Track& track, SearchTarget target) {
+    auto activate = [&] {
+        // Activation can change the layout and destroy other panels.
+        auto panels = search_panels;
+        for (bool visible : {true, false}) {
+            for (auto& weak : panels) {
+                auto panel = weak.lock();
+                if (panel && panel->owner && !!IsWindowVisible(panel->owner->window()) == visible &&
+                    panel->owner->show_release_or_artist(track, target)) return true;
+            }
+        }
+        return false;
+    };
+    if (activate()) return;
+    auto host = ui_element_common_methods_v2::tryGet();
+    if (host.is_valid()) {
+        host->spawn_host_simple(core_api::get_main_window(), guid_search, false);
+        if (activate()) return;
+    }
+    popup_message::g_show("Deezer Search is unavailable in this layout.", "Deezer");
+}
 } // namespace foodeez
