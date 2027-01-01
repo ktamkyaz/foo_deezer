@@ -151,7 +151,13 @@ std::optional<Track> Cache::track(int64_t id) {
     int rc = sqlite3_step(query.value);
     if (rc == SQLITE_DONE) return {};
     if (rc != SQLITE_ROW) throw exception_io_data("Cannot read track cache");
-    return query.document(0).get<Track>();
+    auto payload = query.document(0);
+    auto item = payload.get<Track>();
+    // Older cache entries did not distinguish an album date from a song date.
+    if (item.album_id > 0 && !payload.contains("has_album_date")) {
+        if (auto album = get_json("album/" + std::to_string(item.album_id))) apply_album_metadata(item, *album);
+    }
+    return item;
 }
 void Cache::put_tracks_locked(const TrackList& tracks) {
     Statement insert(db_, "INSERT INTO tracks(id,payload) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload");
@@ -169,19 +175,41 @@ void Cache::put_tracks_locked(const TrackList& tracks) {
             if (item.album.empty()) item.album = old->album;
             if (!item.album_id) item.album_id = old->album_id;
             if (item.album_artist.empty()) item.album_artist = old->album_artist;
-            if (item.release_date.empty()) item.release_date = old->release_date;
+            // A song refresh during playback must not replace the displayed release.
+            if (!item.has_album_date && item.album_id == old->album_id && !old->release_date.empty()) {
+                item.release_date = old->release_date;
+                item.has_album_date = old->has_album_date;
+            }
             if (item.isrc.empty()) item.isrc = old->isrc;
             if (item.cover_url.empty()) item.cover_url = old->cover_url;
             if (item.artist_picture.empty()) item.artist_picture = old->artist_picture;
             if (!item.track_no) item.track_no = old->track_no;
             if (!item.duration_ms) item.duration_ms = old->duration_ms;
-            if (!item.file_size) item.file_size = old->file_size;
+            // Sparse playlist rows can omit the Hi-Res edition. Keep the matching size and format together.
+            if (!item.file_size || (!item.quality_checked_at && old->available_format == "FLAC_24" && old->file_size &&
+                item.available_format != "FLAC_24")) {
+                item.file_size = old->file_size;
+                item.available_format = old->available_format;
+            }
+            if (old->quality_decoded && !item.quality_decoded) {
+                item.sample_rate = old->sample_rate;
+                item.bits_per_sample = old->bits_per_sample;
+                if (old->bitrate) item.bitrate = old->bitrate;
+                item.quality_decoded = true;
+            }
+            if (old->bitrate && !item.bitrate) {
+                if (old->duration_ms) item.duration_ms = old->duration_ms;
+                if (old->sample_rate) item.sample_rate = old->sample_rate;
+                if (old->bits_per_sample) item.bits_per_sample = old->bits_per_sample;
+            }
             if (!item.sample_rate) item.sample_rate = old->sample_rate;
             if (!item.bits_per_sample) item.bits_per_sample = old->bits_per_sample;
+            if (item.available_format.empty()) item.available_format = old->available_format;
+            if (!item.quality_checked_at) item.quality_checked_at = old->quality_checked_at;
             if (!item.bitrate) item.bitrate = old->bitrate;
             if (item.gain == replaygain_info::gain_invalid) item.gain = old->gain;
         }
-        if (item.album_id > 0 && (item.album_artist.empty() || item.release_date.empty() || !item.credits.contains("GENRE"))) {
+        if (item.album_id > 0 && (item.album_artist.empty() || !item.has_album_date || !item.credits.contains("GENRE"))) {
             auto [album, inserted] = albums.try_emplace(item.album_id);
             if (inserted) album->second = get_json("album/" + std::to_string(item.album_id));
             if (album->second) apply_album_metadata(item, *album->second);

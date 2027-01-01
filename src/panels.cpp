@@ -27,6 +27,7 @@ struct View {
     std::u8string name;
     HTREEITEM item = nullptr, parent = nullptr;
     bool playlist_only = false;
+    std::u8string artist_name;
     std::string key() const { return std::to_string(static_cast<int>(kind)) + "/" + std::to_string(id); }
 };
 struct PanelLife { class TrackPanel* owner = nullptr; };
@@ -59,12 +60,12 @@ std::u8string release_label(const json& album, const std::u8string& fallback_art
     if (title.empty()) title = json_text(album, "ALB_TITLE");
     auto artist = album.contains("artist") ? json_text(album.at("artist"), "name") : json_text(album, "ART_NAME");
     if (artist.empty()) artist = fallback_artist.empty() ? u8"Unknown Artist" : fallback_artist;
-    auto year = json_text(album, "release_date");
-    if (year.empty()) year = json_text(album, "PHYSICAL_RELEASE_DATE");
+    auto year = album_release_date(album);
     year = year.size() >= 4 && year.substr(0, 4) != u8"0000" ? year.substr(0, 4) : u8"Unknown Year";
     const auto count = json_int(album, "nb_tracks", json_int(album, "NUMBER_TRACK", -1));
-    return artist + u8" - [" + year + u8"] " + title + u8" (" +
-        (count >= 0 ? utf8_from_int64(count) : std::u8string(u8"?")) + u8")";
+    auto label = artist + u8" - [" + year + u8"] " + title;
+    if (count >= 0) label += u8" (" + utf8_from_int64(count) + u8")";
+    return label;
 }
 
 class DragSource final : public IDropSource {
@@ -167,7 +168,7 @@ protected:
             case id_group: if (HIWORD(wp) == CBN_SELCHANGE) rebuild_results(); return 0;
             case id_search: submit_search(); return 0;
             case id_search_type: if (HIWORD(wp) == CBN_SELCHANGE && !text(query_).empty()) submit_search(); return 0;
-            case id_refresh: if (search_ && is_search_results(current_.kind)) submit_search(); else refresh(false); return 0;
+            case id_refresh: if (search_ && is_search_results(current_.kind)) submit_search(); else refresh(false, true); return 0;
             case id_more: refresh(true); return 0;
             }
             break;
@@ -294,7 +295,7 @@ private:
         current_ = View{type >= 0 && type < 4 ? search_kinds[type] : ViewKind::Search, 0, u8"Search"};
         refresh(false);
     }
-    void refresh(bool append) {
+    void refresh(bool append, bool force = false) {
         if (job_) job_->aborter.set();
         if (search_ && search_text_.empty()) return;
         if (!append) {
@@ -313,7 +314,9 @@ private:
         if (current_.kind == ViewKind::Artist) {
             const auto artist = current_;
             if (!TreeView_GetChild(tree_, artist.item)) {
-                add_view(View{ViewKind::Releases, artist.id, u8"Discography"}, artist.item);
+                View releases{ViewKind::Releases, artist.id, u8"Discography"};
+                releases.artist_name = artist.name;
+                add_view(std::move(releases), artist.item);
                 View top{ViewKind::TopTracks, artist.id, u8"Top Tracks"};
                 top.playlist_only = true;
                 add_view(std::move(top), artist.item);
@@ -321,6 +324,12 @@ private:
             TreeView_Expand(tree_, artist.item, TVE_EXPAND);
             EnableWindow(more_, FALSE);
             status(artist.name);
+            return;
+        }
+        if (!force && current_.kind == ViewKind::Releases && TreeView_GetChild(tree_, current_.item)) {
+            TreeView_Expand(tree_, current_.item, TVE_EXPAND);
+            EnableWindow(more_, FALSE);
+            status(current_.artist_name);
             return;
         }
         job_ = std::make_shared<Job>(); auto job = job_;
@@ -374,7 +383,8 @@ private:
                                 if (!added) throw exception_io_data("Deezer collection pagination did not advance");
                             }
                         }
-                        if (view.kind == ViewKind::Releases || view.kind == ViewKind::SearchAlbums || view.kind == ViewKind::Albums) {
+                        // Artist listings already include release dates. Fetch details only on album open.
+                        if (view.kind == ViewKind::SearchAlbums || view.kind == ViewKind::Albums) {
                             for (auto& album : result->collections) {
                                 aborter.check();
                                 const auto id = json_int(album, "id", json_int(album, "ALB_ID"));
@@ -460,7 +470,7 @@ private:
                     node.name = json_text(item, "title"); if (node.name.empty()) node.name = json_text(item, "TITLE");
                 } else if (view.kind == ViewKind::Albums || view.kind == ViewKind::SearchAlbums || view.kind == ViewKind::Releases) {
                     node.kind = ViewKind::Album; node.id = json_int(item, "id", json_int(item, "ALB_ID"));
-                    node.name = release_label(item, {});
+                    node.name = release_label(item, view.artist_name);
                     node.playlist_only = view.kind == ViewKind::Releases;
                 } else if (view.kind == ViewKind::Artists || view.kind == ViewKind::SearchArtists) {
                     node.kind = ViewKind::Artist; node.id = json_int(item, "id", json_int(item, "ART_ID"));

@@ -16,6 +16,8 @@ struct PlaybackStream {
     StreamFormat format = StreamFormat::Flac;
 };
 
+std::map<int64_t, PlaybackStream> catalog_streams(DeezerApi& api, const std::map<int64_t, std::string>& tokens);
+
 class PlaybackProvider {
 public:
     virtual ~PlaybackProvider() = default;

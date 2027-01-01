@@ -39,6 +39,8 @@ public:
     TrackList mix(int64_t mix_id, int32_t limit = 100, bool include_seed = true);
     void report_listen(int64_t track_id, int64_t seconds, int64_t started, bool in_mix, bool skipped);
     Track track(int64_t id);
+    TrackList catalog_audio(const std::vector<int64_t>& ids, int64_t checked_at,
+        std::map<int64_t, std::string>* tokens = nullptr);
     std::vector<uint8_t> download_image(const std::u8string& url);
     std::vector<uint8_t> fetch_cover(int64_t album_id, const std::u8string& url);
 

@@ -5,6 +5,9 @@
 #include "deezer_crypto.h"
 #include "deezer_stream.h"
 #include "native_services.h"
+#include "gapless.h"
+#include "playlist_audio.h"
+#include <thread>
 #include <CommCtrl.h>
 #include <SDK/contextmenu.h>
 #include <SDK/component.h>
@@ -279,6 +282,10 @@ void credit_tests() {
         gateway.artist == u8"Lead" && gateway.artist_id == 9, "Artist credits changed the primary artist");
     require(tag("COMPOSER") == u8"A, B" && tag("LYRICIST") == u8"Writer", "Missing or duplicate credits");
     require(tag("YEAR") == u8"2024" && tag("DATE") == u8"2024-06-02", "Incorrect year or release date");
+    auto edition = parse_track_json({{"ALB_RELEASE_DATE", "2020-02-29"}, {"PHYSICAL_RELEASE_DATE", "2017-01-01"}});
+    require(edition.has_album_date && edition.release_date == u8"2020-02-29", "Song date won over album date");
+    require(album_release_date({{"release_date", "2021-02-29"}, {"YEAR", 2022}}) == u8"2022" &&
+        album_release_date({{"release_date", "2019-00-00"}}) == u8"2019", "Invalid album date handling");
     auto sparse = gateway;
     sparse.album_artist.clear();
     track_to_info(sparse, info);
@@ -319,6 +326,22 @@ void storage_tests(const std::filesystem::path& directory) {
         {"album", {{"id", 5}, {"title", "Album"}, {"cover_big", "https://example.test/art.jpg"}}}});
     {
         Cache db(path);
+        auto song = parse_track_json({{"SNG_ID", 921}, {"ALB_ID", 90}, {"PHYSICAL_RELEASE_DATE", "2007-04-04"}});
+        auto albumTrack = parse_track_json({{"id", 921}, {"release_date", "2008-05-05"},
+            {"album", {{"id", 90}, {"release_date", "2015-11-12"}}}});
+        db.put_tracks({albumTrack});
+        db.put_tracks({song});
+        file_info_impl tags, decoded;
+        decoded.meta_set("DATE", "1998");
+        track_to_info(db.track(921).value(), tags, &decoded);
+        require(narrow_to_utf8(tags.meta_get("DATE", 0)) == u8"2015-11-12" &&
+            narrow_to_utf8(tags.meta_get("YEAR", 0)) == u8"2015", "Playback replaced the album release date");
+        song.album_id = 91;
+        db.put_tracks({song});
+        require(db.track(921)->release_date == u8"2007-04-04", "Date leaked across album editions");
+        db.put_json("album/91", {{"release_date", "2023-08-03"}});
+        db.put_tracks({song});
+        require(db.track(921)->release_date == u8"2023-08-03", "Cached album did not correct song date");
         db.put_view("profile-a", "favorites", {t, t});
         require(db.view("profile-a", "favorites")->size() == 2, "Playlist duplicates were lost");
         require(!db.view("profile-b", "favorites"), "Profile collection cache leaked across accounts");
@@ -333,6 +356,8 @@ void storage_tests(const std::filesystem::path& directory) {
     }
     {
         Cache reopened(path);
+        require(reopened.track(921)->has_album_date && reopened.track(921)->release_date == u8"2023-08-03",
+            "Album date source did not persist");
         require(reopened.track(123).has_value(), "Track cache did not persist");
         require(reopened.view("profile-a", "favorites")->size() == 2, "Collection cache did not persist");
     }
@@ -651,6 +676,161 @@ void api_tests() {
     }
 }
 
+void gapless_tests() {
+    using namespace foodeez;
+    using namespace std::chrono_literals;
+    GaplessBuffer buffer;
+    const auto now = GaplessBuffer::Clock::now();
+    auto first = buffer.begin(12, "one", now);
+    require(first && !buffer.begin(12, "one", now), "Duplicate preload started");
+    buffer.fail(first, now);
+    require(!buffer.begin(12, "one", now + 2s), "Preload retried too early");
+    auto retry = buffer.begin(12, "one", now + 3s);
+    require(retry && first->job.aborter.is_aborting(), "Failed preload was not replaced");
+    buffer.fail(retry, now + 3s);
+    require(!buffer.begin(12, "one", now + 60s), "Preload retry limit ignored");
+    auto next = buffer.begin(13, "one");
+    require(next && retry->job.aborter.is_aborting(), "Queue change left stale preload active");
+    auto changed = buffer.begin(13, "two");
+    require(changed && next->job.aborter.is_aborting(), "Profile change did not invalidate the buffer");
+    input_decoder::ptr decoder;
+    GaplessBuffer::Chunks chunks;
+    require(!buffer.take(13, "one", decoder, chunks, fb2k::noAbort) && !changed->requested,
+        "Playback claimed another profile's preload");
+    abort_callback_impl cancelled;
+    cancelled.set();
+    rejects([&] { buffer.take(13, "two", decoder, chunks, cancelled); }, "Preload wait ignored abort");
+    require(!changed->requested, "Playback cancellation kept the buffer claimed");
+    require(!buffer.take(13, "two", decoder, chunks, fb2k::noAbort, 0) && changed->job.aborter.is_aborting() &&
+        !buffer.begin(13, "two"), "Timeout did not cancel the stalled preload or started another one");
+    buffer.cancel();
+    auto pending = buffer.begin(13, "two");
+    std::jthread replace([&] {
+        const auto limit = GaplessBuffer::Clock::now() + 1s;
+        while (!pending->requested && GaplessBuffer::Clock::now() < limit) std::this_thread::sleep_for(1ms);
+        buffer.cancel();
+    });
+    require(!buffer.take(13, "two", decoder, chunks, fb2k::noAbort) && pending->job.aborter.is_aborting(),
+        "Cancelled preload blocked the playback thread");
+    replace.join();
+    auto replacement = buffer.begin(14, "two");
+    buffer.fail(pending, now);
+    require(!buffer.begin(14, "two", now + 10s), "Stale failure affected the new preload");
+    buffer.publish(replacement, {}, {});
+    require(!buffer.take(14, "two", decoder, chunks, fb2k::noAbort, 0), "Empty decoder was accepted");
+}
+
+void streaminfo_tests() {
+    using namespace foodeez;
+    for (auto [rate, depth] : {std::pair{44100,16}, {88200,24}, {96000,24}}) {
+        FlacMetadata header{'f','L','a','C',0x80,0,0,34};
+        const uint64_t samples = uint64_t(rate) * 217 + rate * 798 / 1000;
+        uint64_t packed = (uint64_t(rate) << 44) | (uint64_t{1} << 41) | (uint64_t(depth - 1) << 36) | samples;
+        for (int i = 25; i >= 18; --i, packed >>= 8) header[i] = uint8_t(packed);
+        auto track = parse_track_json({{"id", 1}, {"DURATION", "217"}, {"FILESIZE_FLAC", "27360840"}});
+        require(track.average_bitrate() == 1009 && apply_streaminfo(track, header, 27360840), "Missing STREAMINFO");
+        require(track.duration_ms == 217798 && track.bitrate == 1005 && track.sample_rate == rate &&
+            track.bits_per_sample == depth && !needs_quality_lookup(track, 1800000000), "Imprecise STREAMINFO values");
+        file_info_impl info;
+        track_to_info(track, info);
+        require(info.info_get_bitrate() == 1005 && info.info_get_int("samplerate") == rate &&
+            info.info_get_int("bitspersample") == depth && !info.info_get("deezer_estimated_bitrate"),
+            "Playlist properties did not use STREAMINFO");
+        auto invalid = header; invalid[7] = 33;
+        require(!apply_streaminfo(track, invalid, 27360840), "Invalid block length accepted");
+        invalid = header; invalid[21] &= 0xf0;
+        std::fill(invalid.begin() + 22, invalid.begin() + 26, 0);
+        require(!apply_streaminfo(track, invalid, 27360840), "Unknown sample count treated as precise timing");
+        track.duration_ms = 30000;
+        require(!apply_streaminfo(track, header, 27360840) && track.duration_ms == 30000,
+            "Unrelated metadata overwrote track properties");
+    }
+}
+
+void playlist_audio_tests(const std::filesystem::path& directory) {
+    using namespace foodeez;
+    constexpr int64_t now = 1800000000;
+    FixtureApi playlist;
+    playlist.set_arl(std::u8string(192, u8'a'));
+    playlist.responses.push_back(session());
+    std::vector<int64_t> ids;
+    visit_playlist_rows(57, 48, [&](size_t index) { ids.push_back(index + 1); });
+    require(ids.size() == 57 && ids.front() == 49 && ids.back() == 48, "Scan did not wrap to the start");
+    std::vector<bool> filled(57);
+    fetch_audio_batches(ids, [&](const auto& batch) {
+        auto data = json::array();
+        for (auto id : batch) data.push_back({{"SNG_ID", id}, {"DURATION", 200}, {"FILESIZE_FLAC", 25000000}});
+        playlist.responses.push_back({{"results", {{"data", data}}}});
+        for (const auto& row : playlist.catalog_audio(batch, now)) {
+            file_info_impl hint;
+            apply_audio_properties(row, hint);
+            filled.at(row.id - 1) = hint.info_get_bitrate() == 1000;
+        }
+    });
+    require(playlist.paths.size() == 4 && playlist.bodies.back().at("sng_ids").size() == 7 &&
+        std::all_of(filled.begin(), filled.end(), [](bool value) { return value; }),
+        "Bitrate was not populated for every playlist batch");
+    FixtureApi api;
+    api.set_arl(std::u8string(192, u8'a'));
+    require(api.catalog_audio({}, now).empty() && api.paths.empty(), "Empty batch requested a session");
+    const auto playlist_track = parse_track_json({{"SNG_ID", 100}, {"FILESIZE_FLAC_24", "97991191"}, {"DURATION", "247"}});
+    require(playlist_track.average_bitrate() == 3174, "Incorrect Hi-Res bitrate rounding");
+    const auto legacy = json{{"id", 100}, {"sample_rate", 44100}, {"bits_per_sample", 16},
+        {"quality_checked_at", now}, {"available_format", "FLAC"}}.get<Track>();
+    require(needs_quality_lookup(legacy, now + 1), "Existing format-only cache blocked the bitrate scan");
+    require(!parse_track_json({{"FILESIZE_FLAC", "12345"}, {"DURATION", 0}}).average_bitrate(),
+        "Zero duration produced a bitrate");
+    require(needs_quality_lookup(playlist_track, now), "File size blocked STREAMINFO prefetch");
+    api.responses = {session(), json::parse(R"({"results":{"data":[
+        {"SNG_ID":"103","SAMPLE_RATE":"96000","BIT_DEPTH":24,"DURATION":100,"FILESIZE_FLAC_24":25000000},
+        {"SNG_ID":"102","FILESIZE_FLAC":"66608763","FILESIZE_FLAC_24":"0","DURATION":"206"},
+        {"SNG_ID":"101","FILESIZE_FLAC":"31719753","FILESIZE_FLAC_24":"96679162","DURATION":"270","TRACK_TOKEN":"private"},
+        {"SNG_ID":"101","SAMPLE_RATE":1},{"SNG_ID":"999"}
+    ]}})")};
+    auto rows = api.catalog_audio({101,102,101,103}, now);
+    require(api.paths.size() == 2 && api.paths.back().find(L"song.getListData") != std::wstring::npos &&
+        api.bodies.back().at("sng_ids") == json::array({101,102,103}), "Catalog batch did not deduplicate IDs");
+    require(rows.size() == 3 && rows[0].id == 103 && rows[0].sample_rate == 96000 && rows[0].bits_per_sample == 24,
+        "Catalog properties were assigned by position or an unrelated ID was retained");
+    require(rows[1].available_format == "FLAC" && rows[2].available_format == "FLAC_24" &&
+        !rows[1].sample_rate && !rows[1].bits_per_sample && !rows[2].sample_rate && !rows[2].bits_per_sample,
+        "File sizes were interpreted as exact decoder properties");
+    require(!needs_quality_lookup(rows[2], now + 60) && needs_quality_lookup(rows[2], now + 7 * 86400) &&
+        needs_quality_lookup(rows[0], now + 7 * 86400), "Estimated bitrate prevented a fresh metadata scan");
+    file_info_impl info;
+    info.meta_set("TITLE", "Existing");
+    apply_audio_properties(rows[2], info);
+    require(rows[1].average_bitrate() == 2587 && info.info_get_bitrate() == 2865 &&
+        info.info_get_int("deezer_estimated_bitrate") && !rows[2].should_update_bitrate(info),
+        "Bitrate hint did not follow the preferred edition");
+    require(narrow_to_utf8(info.info_get("deezer_available_format")) == u8"FLAC_24" &&
+        !info.info_get("samplerate") && !info.info_get("bitspersample") && narrow_to_utf8(info.meta_get("TITLE", 0)) == u8"Existing",
+        "Availability hint changed known tags or fabricated properties");
+    const auto path = directory / L"audio-cache.sqlite";
+    {
+        Cache db(path);
+        db.put_tracks(rows);
+        auto track = *db.track(101);
+        require(!needs_quality_lookup(track, now + 1) && json(track).dump().find("private") == std::string::npos,
+            "Catalog hint lost timestamp or retained token");
+        require(!read_decoder_properties(track, info), "An incomplete decoder result was cached");
+        info.info_set_int("samplerate", 88200);
+        info.info_set_int("bitspersample", 24);
+        info.info_remove("deezer_estimated_bitrate");
+        info.info_set_bitrate(2861);
+        require(read_decoder_properties(track, info) && !read_decoder_properties(track, info), "Repeated decoder update");
+        require(!rows[2].should_update_bitrate(info), "Catalog estimate would replace decoder bitrate");
+        db.put_tracks({track});
+        db.put_tracks({parse_track_json({{"id", 101}, {"sample_rate", 44100}, {"bits_per_sample", 16}, {"FILESIZE_FLAC", 31719753}})});
+    }
+    Cache reopened(path);
+    auto decoded = reopened.track(101);
+    require(decoded && decoded->average_bitrate() == 2861 && decoded->file_size == 96679162 &&
+        decoded->sample_rate == 88200 && decoded->bits_per_sample == 24 && decoded->quality_decoded &&
+        decoded->available_format == "FLAC_24" && !needs_quality_lookup(*decoded, now + 30 * 86400),
+        "Stale catalog response overwrote confirmed properties or cache did not persist");
+}
+
 void playback_info_tests() {
     using namespace foodeez;
     Track cached;
@@ -704,7 +884,40 @@ int wmain(int argc, wchar_t** argv) {
         require(argc >= 2 && argc <= 4, "Pass an isolated test data directory and optional live-test flags");
         foodeez::Cache::initialize(argv[1]);
         crypto_tests(); parser_tests(); storage_tests(argv[1]); tree_view_tests(); api_tests();
-        credit_tests(); playback_info_tests();
+        credit_tests(); playback_info_tests(); playlist_audio_tests(argv[1]); gapless_tests(); streaminfo_tests();
+        const bool compare_headers = argc == 3 && std::wstring_view(argv[2]) == L"--compare-streaminfo";
+        if (compare_headers || (argc == 3 && std::wstring_view(argv[2]) == L"--live-streaminfo")) {
+            using namespace foodeez;
+            DeezerApi api;
+            const auto credential = std::getenv("FOODEEZ_TEST_ARL");
+            require(credential && *credential, "No test session");
+            api.set_arl(narrow_to_utf8(credential));
+            std::map<int64_t, std::string> tokens;
+            std::vector<int64_t> ids{372270931,536420982,59509421};
+            std::map<int64_t, Track> expected;
+            if (compare_headers) {
+                for (auto& id : ids) {
+                    Track row;
+                    require(bool(std::cin >> id >> row.sample_rate >> row.bits_per_sample >> row.bitrate) && id > 0,
+                        "Expected three track IDs and decoder properties on stdin");
+                    expected.emplace(id, row);
+                }
+            }
+            auto tracks = api.catalog_audio(ids, 0, &tokens);
+            auto streams = catalog_streams(api, tokens);
+            require(tracks.size() == 3 && streams.size() == 3, "Missing catalog metadata");
+            for (auto& track : tracks) {
+                fb2k::noAbort.sleep(0.5);
+                require(fetch_streaminfo(track, streams.at(track.id), fb2k::noAbort), "Invalid FLAC metadata");
+                if (compare_headers) {
+                    const auto& row = expected.at(track.id);
+                    require(row.sample_rate == track.sample_rate && row.bits_per_sample == track.bits_per_sample &&
+                        row.bitrate == track.bitrate, "Header and decoder properties differ");
+                }
+                std::cout << "STREAMINFO: " << track.sample_rate << " Hz " << track.bits_per_sample
+                    << " bit " << track.bitrate << " kbps " << track.duration_ms << " ms\n";
+            }
+        }
         artwork_download_tests();
         int panels = 0, input = 0, art = 0, filesystems = 0, preferences = 0;
         constexpr auto path = "deezer://track/42";

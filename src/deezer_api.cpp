@@ -231,6 +231,29 @@ void DeezerApi::report_listen(int64_t track_id, int64_t seconds, int64_t started
     }}});
 }
 
+TrackList DeezerApi::catalog_audio(const std::vector<int64_t>& ids, int64_t checked_at,
+    std::map<int64_t, std::string>* tokens) {
+    if (tokens) tokens->clear();
+    std::set<int64_t> requested(ids.begin(), ids.end());
+    if (requested.empty()) return {};
+    const auto payload = gateway(u8"song.getListData", {{"sng_ids", requested}});
+    const auto rows = track_rows(payload);
+    if (!rows) throw exception_io_data("Invalid Deezer track metadata response");
+    TrackList result;
+    for (const auto& entry : *rows) {
+        const auto& row = entry.contains("track") ? entry.at("track") : entry;
+        auto track = parse_track_json(row);
+        if (!requested.erase(track.id)) continue;
+        if (tokens) {
+            const auto token = json_text(row, "TRACK_TOKEN");
+            if (!token.empty()) tokens->emplace(track.id, bytes(token));
+        }
+        track.quality_checked_at = checked_at;
+        result.push_back(std::move(track));
+    }
+    return result;
+}
+
 Track DeezerApi::track(int64_t id) {
     std::u8string path = u8"track/" + utf8_from_int64(id);
     return parse_track(parse_public(public_get(path)));

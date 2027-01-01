@@ -29,6 +29,7 @@ public:
         auto arl = utf8_from_wide(text(arl_));
         if (arl != Sessions::get().selected().arl) {
             Sessions::get().save(std::move(arl));
+            refresh_playlist_audio();
             sync_deezer_favorites();
         }
         set_listening_reports_enabled(SendMessageW(report_, BM_GETCHECK, 0, 0) == BST_CHECKED);

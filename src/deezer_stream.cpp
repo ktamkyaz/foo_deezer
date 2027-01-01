@@ -5,6 +5,7 @@
 
 #include <winhttp.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <cwchar>
@@ -18,7 +19,7 @@ constexpr t_filesize window_size = 256u * 1024;
 
 class MediaFile : public file_v2 {
 public:
-    MediaFile(const char* url, abort_callback& aborter) {
+    MediaFile(const char* url, abort_callback& aborter, bool metadata_only = false) {
         aborter.check();
         const auto wide_url = wide_from_utf8(narrow_to_utf8(url));
         URL_COMPONENTSW parts{};
@@ -37,7 +38,7 @@ public:
         if (!session_) throw exception_io_data("Cannot initialize Deezer media connection");
         connection_.reset(WinHttpConnect(session_.get(), host.c_str(), parts.nPort, 0));
         if (!connection_) throw exception_io_data("Cannot connect to Deezer media host");
-        load_window(0, aborter);
+        load_window(0, aborter, metadata_only);
     }
     t_size read(void* buffer, t_size bytes, abort_callback& aborter) override {
         aborter.check();
@@ -111,14 +112,19 @@ private:
         if (first_.size() + read > limit) throw exception_io_data("Deezer media exceeds its size limit");
         first_.insert(first_.end(), buffer.data(), buffer.data() + read);
     }
-    void load_window(t_filesize start, abort_callback& aborter) {
+    void load_window(t_filesize start, abort_callback& aborter, bool metadata_only = false) {
         aborter.check();
-        const auto length = start == 0 ? window_size : 4 * window_size;
+        const auto length = metadata_only ? FlacMetadata{}.size() : start == 0 ? window_size : 4 * window_size;
         const auto end = std::min(start + length, size_) - 1;
         const auto range = L"Range: bytes=" + std::to_wstring(start) + L"-" + std::to_wstring(end);
         Handle request(WinHttpOpenRequest(connection_.get(), L"GET", path_.c_str(), nullptr, WINHTTP_NO_REFERER,
             WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE), WinHttpCloseHandle);
         if (!request) throw exception_io_data("Cannot create Deezer media request");
+        if (metadata_only) {
+            DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)))
+                throw exception_io_data("Cannot restrict metadata request");
+        }
         WinHttpSetTimeouts(request.get(), 8000, 8000, 8000, 8000);
         if (!WinHttpSendRequest(request.get(), range.c_str(), static_cast<DWORD>(range.size()),
             WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(request.get(), nullptr)) {
@@ -130,7 +136,7 @@ private:
         if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_HEADER_NAME_BY_INDEX, &status, &bytes, WINHTTP_NO_HEADER_INDEX))
             throw exception_io_data("Invalid Deezer media HTTP response");
-        if (status == 200 && start == 0 && size_ == filesize_invalid) {
+        if (!metadata_only && status == 200 && start == 0 && size_ == filesize_invalid) {
             DWORD length = 0; bytes = sizeof(length);
             if (WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
                 WINHTTP_HEADER_NAME_BY_INDEX, &length, &bytes, WINHTTP_NO_HEADER_INDEX)) {
@@ -141,6 +147,8 @@ private:
             sequential_request_ = std::move(request);
             return;
         }
+        if (metadata_only && (status == 401 || status == 403 || status == 429))
+            throw MetadataAccessError("Deezer metadata access denied or rate limited");
         if (status != 206)
             throw exception_io_data(("Deezer media host returned HTTP " + std::to_string(status)).c_str());
         wchar_t header[128]{};
@@ -150,7 +158,8 @@ private:
         if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX,
             header, &bytes, WINHTTP_NO_HEADER_INDEX) ||
             std::swscanf(header, L"bytes %llu-%llu/%llu%c", &from, &to, &total, &trailing) != 3 ||
-            total == 0 || total > max_media_size || (size_ != filesize_invalid && total != size_) ||
+            total == 0 || total > max_media_size || (metadata_only && total < 42) ||
+            (size_ != filesize_invalid && total != size_) ||
             from != start || from >= total || to != std::min<t_filesize>(end, total - 1))
             throw exception_io_data("Invalid Deezer media Content-Range");
         std::vector<uint8_t> data(static_cast<size_t>(to - from + 1));
@@ -173,6 +182,44 @@ private:
 };
 
 } // namespace
+
+bool apply_streaminfo(Track& track, const FlacMetadata& header, uint64_t file_size) {
+    // FLAC marker, first block type STREAMINFO and its mandatory 34-byte length.
+    if (std::memcmp(header.data(), "fLaC", 4) || (header[4] & 127) != 0 ||
+        header[5] || header[6] || header[7] != 34 || file_size <= 42 || file_size > max_media_size) return false;
+    uint64_t packed = 0;
+    for (size_t i = 18; i < 26; ++i) packed = (packed << 8) | header[i];
+    const auto rate = static_cast<int32_t>(packed >> 44);
+    const auto depth = static_cast<int32_t>((packed >> 36) & 31) + 1;
+    const auto samples = packed & ((uint64_t{1} << 36) - 1);
+    if (rate < 8000 || rate > 768000 || depth < 4 || !samples) return false;
+    const double seconds = static_cast<double>(samples) / rate;
+    if (seconds < 0.1 || (track.duration_ms && std::abs(seconds - track.duration_ms / 1000.0) > 2.0)) return false;
+    const auto bitrate = audio_math::bitrate_kbps(file_size, seconds);
+    if (!bitrate || bitrate > INT32_MAX) return false;
+    track.sample_rate = rate;
+    track.bits_per_sample = depth;
+    track.duration_ms = static_cast<int64_t>(std::llround(seconds * 1000));
+    track.file_size = static_cast<int64_t>(file_size);
+    track.bitrate = static_cast<int32_t>(bitrate);
+    return true;
+}
+
+bool fetch_streaminfo(Track& track, const PlaybackStream& stream, abort_callback& aborter) {
+    if (stream.track_id <= 0 || stream.track_id != track.id) return false;
+    file::ptr source = new service_impl_t<MediaFile>(stream.media_url.c_str(), aborter, true);
+    const auto size = source->get_size(aborter);
+    FlacMetadata header{};
+    source->read_object(header.data(), header.size(), aborter);
+    if (stream.encrypted) {
+        // Use the existing playback transform on scratch storage. Only metadata was requested.
+        std::array<uint8_t, crypto::kStripeBlockSize> scratch{};
+        std::copy(header.begin(), header.end(), scratch.begin());
+        crypto::stripe_decrypt_unit(crypto::deezer_blowfish_key(track.id), 0, scratch.data(), scratch.size());
+        std::copy_n(scratch.begin(), header.size(), header.begin());
+    }
+    return apply_streaminfo(track, header, size);
+}
 
 file::ptr open_deezer_flac(const PlaybackStream& stream, abort_callback& aborter) {
     file::ptr media = new service_impl_t<MediaFile>(stream.media_url, aborter);

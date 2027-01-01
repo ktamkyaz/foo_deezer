@@ -9,6 +9,7 @@ struct NativeTracks {
 };
 NativeTracks prepare_tracks(const TrackList& tracks, abort_callback& aborter);
 void sync_deezer_favorites();
+void refresh_playlist_audio();
 void publish_deezer_favorites(const std::string& profile, const TrackList& tracks);
 void open_track_mix(int64_t seed, std::u8string title);
 enum class SearchTarget { Artist, Album };

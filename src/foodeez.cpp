@@ -4,6 +4,7 @@
 #include <Shlwapi.h>
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <limits>
 
@@ -142,13 +143,21 @@ struct Names {
     }
 };
 
-std::u8string release_date(const json& value) {
-    for (auto key : {"release_date", "PHYSICAL_RELEASE_DATE", "DIGITAL_RELEASE_DATE", "RELEASE_DATE", "ALB_RELEASE_DATE", "YEAR"}) {
+std::u8string release_date(const json& value, std::initializer_list<const char*> keys) {
+    for (auto key : keys) {
         auto date = json_text(value, key);
         if (date.empty() && json_int(value, key) > 0) date = utf8_from_int64(json_int(value, key));
-        if ((date.size() == 4 || (date.size() > 4 && date[4] == u8'-')) &&
-            !date.starts_with(u8"0000") && date.find_first_not_of(u8"0123456789") >= 4)
-            return date.substr(4, 3) == u8"-00" ? date.substr(0, 4) : date;
+        if (date.size() < 4 || date.starts_with(u8"0000") || date.find_first_not_of(u8"0123456789") < 4) continue;
+        if (date.size() == 4 || date.substr(4) == u8"-00-00") return date.substr(0, 4);
+        if ((date.size() != 7 && date.size() != 10) || date[4] != u8'-' ||
+            date.substr(5, 2).find_first_not_of(u8"0123456789") != std::u8string::npos) continue;
+        auto pair = [&](size_t i) { return unsigned((date[i] - u8'0') * 10 + date[i+1] - u8'0'); };
+        const std::chrono::month month{pair(5)};
+        if (!month.ok()) continue;
+        if (date.size() == 7 || date.substr(7) == u8"-00") return date.substr(0, 7);
+        if (date[7] != u8'-' || date.find_first_not_of(u8"0123456789", 8) != std::u8string::npos) continue;
+        const std::chrono::year year{int(pair(0) * 100 + pair(2))};
+        if ((year / month / std::chrono::day{pair(8)}).ok()) return date;
     }
     return {};
 }
@@ -158,10 +167,17 @@ void add_tag(Track& track, const char* key, const std::u8string& value) {
 }
 }
 
+std::u8string album_release_date(const json& album) {
+    return release_date(album, {"release_date", "ALB_RELEASE_DATE", "PHYSICAL_RELEASE_DATE", "DIGITAL_RELEASE_DATE", "RELEASE_DATE", "YEAR"});
+}
+
 void apply_album_metadata(Track& track, const json& album) {
     if (track.album.empty()) track.album = json_text(album, "title");
     if (track.cover_url.empty()) track.cover_url = cover_url(album);
-    if (track.release_date.empty()) track.release_date = release_date(album);
+    if (auto date = album_release_date(album); !date.empty()) {
+        track.release_date = std::move(date);
+        track.has_album_date = true;
+    }
     Names names;
     names.read(album, "artist");
     names.read(album, "contributors", true, false);
@@ -214,7 +230,12 @@ Track parse_track_json(const json& value, std::u8string view_key, int32_t positi
         auto picture = json_text(value, "ALB_PICTURE");
         if (!picture.empty()) out.cover_url = u8"https://e-cdns-images.dzcdn.net/images/cover/" + picture + u8"/1000x1000-000000-80-0-0.jpg";
     }
-    if (out.release_date.empty()) out.release_date = release_date(value);
+    if (out.release_date.empty()) {
+        out.release_date = release_date(value, {"ALB_RELEASE_DATE"});
+        out.has_album_date = !out.release_date.empty();
+    }
+    if (out.release_date.empty())
+        out.release_date = release_date(value, {"release_date", "PHYSICAL_RELEASE_DATE", "DIGITAL_RELEASE_DATE", "RELEASE_DATE", "YEAR"});
     Names artists;
     artists.add(out.artist);
     artists.read(value, "ARTISTS", true);
@@ -245,6 +266,18 @@ Track parse_track_json(const json& value, std::u8string view_key, int32_t positi
     if (auto bpm = value.find("bpm"); bpm != value.end() && bpm->is_number() && bpm->get<double>() > 0)
         out.credits["BPM"] = bpm->dump();
     out.isrc = json_text(value, "isrc");
+    // A separate 24-bit edition is a catalog capability, not a decoded stream.
+    const auto high_size = json_int(value, "FILESIZE_FLAC_24", -1);
+    const auto standard_size = json_int(value, "FILESIZE_FLAC");
+    if (high_size > 0 || standard_size > 0) {
+        out.available_format = high_size > 0 ? "FLAC_24" : "FLAC";
+        out.file_size = high_size > 0 ? high_size : standard_size;
+    }
+    const auto rate = json_int(value, "sample_rate", json_int(value, "SAMPLE_RATE"));
+    const auto depth = json_int(value, "bits_per_sample", json_int(value, "BITS_PER_SAMPLE",
+        json_int(value, "bit_depth", json_int(value, "BIT_DEPTH"))));
+    if (rate >= 8000 && rate <= 768000) out.sample_rate = static_cast<int32_t>(rate);
+    if (depth >= 4 && depth <= 32) out.bits_per_sample = static_cast<int32_t>(depth);
     if (out.isrc.empty()) out.isrc = json_text(value, "ISRC");
     const auto duration = json_int(value, "duration", json_int(value, "DURATION"));
     out.duration_ms = duration > 0 && duration <= INT64_MAX / 1000 ? duration * 1000 : 0;
@@ -291,6 +324,54 @@ int64_t track_id_from_path(const char* path) {
     return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && id > 0 ? id : 0;
 }
 
+int32_t Track::average_bitrate() const {
+    if (bitrate > 0) return bitrate; // Prefer the decoder's actual stream over the catalog edition.
+    if (file_size <= 0 || duration_ms <= 0) return 0;
+    // Bits per millisecond = kbps. Catalog durations are rounded to whole seconds.
+    const double kbps = std::round(8.0 * file_size / duration_ms);
+    return kbps > 0 && kbps <= INT32_MAX ? static_cast<int32_t>(kbps) : 0;
+}
+
+bool Track::should_update_bitrate(const file_info& info) const {
+    const auto kbps = average_bitrate();
+    const auto known = info.info_get_bitrate();
+    const bool estimated = info.info_get_int("deezer_estimated_bitrate") > 0;
+    if (bitrate > 0) return estimated || known != kbps;
+    return kbps && kbps != known && (!known || estimated);
+}
+
+bool needs_quality_lookup(const Track& track, int64_t now) {
+    if (track.sample_rate && track.bits_per_sample && track.bitrate) return false;
+    constexpr int64_t retry_after = 24 * 60 * 60;
+    return !track.quality_checked_at || track.quality_checked_at > now || now - track.quality_checked_at >= retry_after;
+}
+
+bool read_decoder_properties(Track& track, const file_info& info) {
+    const auto rate = info.info_get_int("samplerate"), depth = info.info_get_int("bitspersample");
+    const auto bitrate = info.info_get_bitrate();
+    const bool new_bitrate = bitrate > 0 && bitrate <= INT32_MAX && bitrate != track.bitrate &&
+        !info.info_get_int("deezer_estimated_bitrate");
+    if (new_bitrate) track.bitrate = static_cast<int32_t>(bitrate);
+    if (rate < 8000 || rate > 768000 || depth < 4 || depth > 32 ||
+        (track.quality_decoded && track.sample_rate == rate && track.bits_per_sample == depth))
+        return new_bitrate;
+    track.sample_rate = static_cast<int32_t>(rate);
+    track.bits_per_sample = static_cast<int32_t>(depth);
+    track.quality_decoded = true;
+    return true;
+}
+
+void apply_audio_properties(const Track& track, file_info& info) {
+    if (track.should_update_bitrate(info)) {
+        info.info_set_bitrate(track.average_bitrate());
+        if (track.bitrate) info.info_remove("deezer_estimated_bitrate");
+        else info.info_set_int("deezer_estimated_bitrate", 1);
+    }
+    if (track.sample_rate > 0) info.info_set_int("samplerate", track.sample_rate);
+    if (track.bits_per_sample > 0) info.info_set_int("bitspersample", track.bits_per_sample);
+    if (!track.available_format.empty()) info.info_set("deezer_available_format", track.available_format.c_str());
+}
+
 void track_to_info(const Track& track, file_info& info, const file_info* decoded) {
     info.reset();
     auto meta = [&](const char* key, const std::u8string& value) {
@@ -308,11 +389,9 @@ void track_to_info(const Track& track, file_info& info, const file_info* decoded
     if (track.track_no > 0) info.meta_set("TRACKNUMBER", std::to_string(track.track_no).c_str());
     if (track.disc_number > 0) info.meta_set("DISCNUMBER", std::to_string(track.disc_number).c_str());
     info.set_length(track.duration_ms / 1000.0);
-    // Public metadata does not establish the delivered audio format.
-    if (track.sample_rate > 0) info.info_set_int("samplerate", track.sample_rate);
-    if (track.bits_per_sample > 0) info.info_set_int("bitspersample", track.bits_per_sample);
-    if (track.bitrate > 0) info.info_set_bitrate(track.bitrate);
+    apply_audio_properties(track, info);
     if (decoded) {
+        if (decoded->info_get_bitrate() > 0) info.info_remove("deezer_estimated_bitrate");
         if (decoded->get_length() > 0) info.set_length(decoded->get_length());
         for (t_size i = 0; i < decoded->info_get_count(); ++i)
             info.info_set(decoded->info_enum_name(i), decoded->info_enum_value(i));
@@ -328,9 +407,11 @@ void to_json(json& value, const Track& t) {
         {"artists", bytes(t.artists)}, {"credits", t.credits},
         {"album_artist", bytes(t.album_artist)}, {"cover_url", bytes(t.cover_url)},
         {"artist_picture", bytes(t.artist_picture)}, {"release_date", bytes(t.release_date)},
+        {"has_album_date", t.has_album_date},
         {"isrc", bytes(t.isrc)}, {"duration_ms", t.duration_ms}, {"track_no", t.track_no},
         {"disc_number", t.disc_number}, {"bitrate", t.bitrate}, {"sample_rate", t.sample_rate},
         {"bits_per_sample", t.bits_per_sample}, {"file_size", t.file_size}, {"gain", t.gain},
+        {"available_format", t.available_format}, {"streaminfo_checked_at", t.quality_checked_at}, {"quality_decoded", t.quality_decoded},
         {"added_at", t.added_at}};
 }
 
@@ -346,6 +427,11 @@ void from_json(const json& value, Track& t) {
     t.track_no = static_cast<int32_t>(json_int(value, "track_no")); t.disc_number = json_int(value, "disc_number");
     t.bitrate = static_cast<int32_t>(json_int(value, "bitrate")); t.sample_rate = static_cast<int32_t>(json_int(value, "sample_rate"));
     t.bits_per_sample = static_cast<int32_t>(json_int(value, "bits_per_sample")); t.file_size = json_int(value, "file_size");
+    t.available_format = value.value("available_format", std::string{});
+    // Older catalog timestamps never established that STREAMINFO was inspected.
+    t.quality_checked_at = json_int(value, "streaminfo_checked_at");
+    t.quality_decoded = value.value("quality_decoded", false);
+    t.has_album_date = value.value("has_album_date", false) && !t.release_date.empty();
     t.added_at = json_int(value, "added_at"); t.gain = value.value("gain", static_cast<double>(replaygain_info::gain_invalid));
     if (t.id > 0) t.path = make_track_path(t.id);
 }

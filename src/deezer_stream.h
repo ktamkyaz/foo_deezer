@@ -10,6 +10,13 @@
 namespace foodeez {
 
 struct PlaybackStream;
+using FlacMetadata = std::array<uint8_t, 32>;
+class MetadataAccessError : public exception_io_data {
+public:
+    using exception_io_data::exception_io_data;
+};
+bool apply_streaminfo(Track& track, const FlacMetadata& header, uint64_t file_size);
+bool fetch_streaminfo(Track& track, const PlaybackStream& stream, abort_callback& aborter);
 file::ptr open_deezer_flac(const PlaybackStream& stream, abort_callback& aborter);
 
 // Read-only, seekable view of a Deezer BF_CBC_STRIPE media stream. Reads from
