@@ -8,8 +8,8 @@ of course it's vibecoded
 > i will not be responsible for how you use this repo
 > https://www.deezer.com/legal/cgu
 
-![deezer flows](./docs/screenshots/foobar2000_neXjvP9tLf.png)
-![album search](./docs/screenshots/foobar2000_6X3NpQyixQ.png)
+![deezer flows](./docs/screenshots/1.png)
+![album search](./docs/screenshots/2.png)
 
 ## installation
 
@@ -18,6 +18,8 @@ of course it's vibecoded
 > [!IMPORTANT]
 > this project requires a Deezer account with _Premium or Family subscription_, **free accounts wouldn't be supported**
 3. add **Deezer Library** and **Deezer Search** UI elements using layout edit
+
+https://github.com/user-attachments/assets/2e6a33d8-a424-4ad8-9d0f-bf9a5f6fb743
 
 ## build
 
