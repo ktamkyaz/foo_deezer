@@ -186,7 +186,7 @@ int64_t track_id_from_path(const char* path) {
     return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && id > 0 ? id : 0;
 }
 
-void track_to_info(const Track& track, file_info& info) {
+void track_to_info(const Track& track, file_info& info, const file_info* decoded) {
     info.reset();
     auto meta = [&](const char* key, const std::u8string& value) {
         if (!value.empty()) info.meta_set(key, bytes(value).c_str());
@@ -203,6 +203,11 @@ void track_to_info(const Track& track, file_info& info) {
     if (track.sample_rate > 0) info.info_set_int("samplerate", track.sample_rate);
     if (track.bits_per_sample > 0) info.info_set_int("bitspersample", track.bits_per_sample);
     if (track.bitrate > 0) info.info_set_bitrate(track.bitrate);
+    if (decoded) {
+        if (decoded->get_length() > 0) info.set_length(decoded->get_length());
+        for (t_size i = 0; i < decoded->info_get_count(); ++i)
+            info.info_set(decoded->info_enum_name(i), decoded->info_enum_value(i));
+    }
     if (track.gain != replaygain_info::gain_invalid && std::isfinite(track.gain)) {
         replaygain_info rg; rg.m_track_gain = static_cast<float>(track.gain); info.set_replaygain(rg);
     }

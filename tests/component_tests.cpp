@@ -508,12 +508,14 @@ void api_tests() {
     playback.responses = {session(), {{"error", json::array()}, {"results", {{"TRACK_TOKEN", "fixture-track-token"}}}},
         json::parse(R"({"data":[{"media":[{"type":"FULL","format":"MP3_128","cipher":{"type":"NONE"},"sources":[{"url":"https://example.test/preview"}]}]}]})")};
     rejects([&] { PlaybackProvider::get().resolve({12}, playback, fb2k::noAbort); }, "MP3 fallback was accepted");
-    require(playback.bodies.back().at("media")[0].at("formats")[0].at("format") == "FLAC", "Provider did not request FLAC first");
+    const auto& formats = playback.bodies.back().at("media")[0].at("formats");
+    require(formats.at(0).at("format") == "FLAC_24" && formats.at(1).at("format") == "FLAC",
+        "Provider did not prefer Hi-Res with standard FLAC as fallback");
     FixtureApi encrypted; encrypted.set_arl(std::u8string(192, u8'a'));
     encrypted.responses = {session(), {{"error", json::array()}, {"results", {{"TRACK_TOKEN", "fixture-track-token"}}}},
         json::parse(R"({"data":[{"media":[{"type":"FULL","format":"FLAC","cipher":{"type":"BF_CBC_STRIPE"},"sources":[{"url":"https://example.test/encrypted"}]}]}]})")};
     const auto encrypted_stream = PlaybackProvider::get().resolve({12}, encrypted, fb2k::noAbort);
-    require(encrypted_stream.encrypted &&
+    require(encrypted_stream.format == StreamFormat::Flac && encrypted_stream.encrypted &&
         std::string(encrypted_stream.media_url) == "https://example.test/encrypted",
         "Encrypted FLAC stream was not marked for decryption");
     FixtureApi flac; flac.set_arl(std::u8string(192, u8'a'));
@@ -521,6 +523,51 @@ void api_tests() {
         json::parse(R"({"data":[{"media":[{"type":"FULL","format":"FLAC","cipher":{"type":"NONE"},"sources":[{"url":"https://example.test/full.flac"}]}]}]})")};
     require(std::string(PlaybackProvider::get().resolve({12}, flac, fb2k::noAbort).media_url) == "https://example.test/full.flac",
         "Full FLAC provider response was rejected");
+
+    auto resolve = [](json media) {
+        FixtureApi api; api.set_arl(std::u8string(192, u8'a'));
+        api.responses = {session(), {{"results", {{"TRACK_TOKEN", "fixture-track-token"}}}},
+            {{"data", json::array({{{"media", media}}})}}};
+        return PlaybackProvider::get().resolve({12}, api, fb2k::noAbort);
+    };
+    const json standard = {{"type", "FULL"}, {"format", "FLAC"}, {"cipher", {{"type", "NONE"}}},
+        {"sources", json::array({{{"url", "https://example.test/standard"}}})}};
+    const json high = {{"media_type", "FULL"}, {"format", "FLAC_24"}, {"cipher", {{"type", "BF_CBC_STRIPE"}}},
+        {"sources", json::array({{{"url", "https://example.test/high"}}})}};
+    for (const auto& media : {json::array({standard, high}), json::array({high, standard}), json::array({high})}) {
+        const auto selected = resolve(media);
+        require(selected.format == StreamFormat::Flac24 && selected.encrypted && selected.track_id == 12 &&
+            std::string(selected.media_url) == "https://example.test/high", "Usable Hi-Res stream was not preferred");
+    }
+    auto preview = high, missing = high, insecure = high, unknown = high;
+    preview["media_type"] = "PREVIEW";
+    missing.erase("sources");
+    insecure["sources"][0]["url"] = "http://example.test/insecure";
+    unknown["cipher"]["type"] = "UNKNOWN";
+    for (const auto& invalid : {preview, missing, insecure, unknown}) {
+        const auto selected = resolve(json::array({invalid, standard}));
+        require(selected.format == StreamFormat::Flac && !selected.encrypted &&
+            std::string(selected.media_url) == "https://example.test/standard", "Invalid Hi-Res prevented FLAC fallback");
+        rejects([&] { resolve(json::array({invalid})); }, "Invalid Hi-Res was accepted");
+    }
+}
+
+void playback_info_tests() {
+    using namespace foodeez;
+    Track cached;
+    cached.id = 42;
+    cached.sample_rate = 44100;
+    cached.bits_per_sample = 16;
+    for (auto [rate, depth] : {std::pair{96000, 24}, {88200, 24}, {44100, 16}}) {
+        file_info_impl decoded, info;
+        decoded.info_set("codec", "FLAC");
+        decoded.info_set_int("samplerate", rate);
+        decoded.info_set_int("bitspersample", depth);
+        decoded.set_length(2.5);
+        track_to_info(cached, info, &decoded);
+        require(info.info_get_int("samplerate") == rate && info.info_get_int("bitspersample") == depth &&
+            info.get_length() == 2.5, "Decoder properties did not override cached track metadata");
+    }
 }
 
 void artwork_download_tests() {
@@ -558,6 +605,7 @@ int wmain(int argc, wchar_t** argv) {
         require(argc >= 2 && argc <= 4, "Pass an isolated test data directory and optional live-test flags");
         foodeez::Cache::initialize(argv[1]);
         crypto_tests(); parser_tests(); storage_tests(argv[1]); tree_view_tests(); api_tests();
+        playback_info_tests();
         artwork_download_tests();
         int panels = 0, input = 0, art = 0, filesystems = 0, preferences = 0;
         constexpr auto path = "deezer://track/42";

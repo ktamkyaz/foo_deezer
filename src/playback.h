@@ -3,6 +3,7 @@
 
 namespace foodeez {
 enum class AudioQuality { Flac };
+enum class StreamFormat { Flac, Flac24 };
 struct PlaybackRequest { int64_t track_id = 0; AudioQuality quality = AudioQuality::Flac; };
 
 // Resolved media location. `encrypted` marks BF_CBC_STRIPE media; those
@@ -12,6 +13,7 @@ struct PlaybackStream {
     pfc::string8 media_url;
     int64_t track_id = 0;
     bool encrypted = false;
+    StreamFormat format = StreamFormat::Flac;
 };
 
 class PlaybackProvider {

@@ -607,12 +607,8 @@ public:
         }
     }
     void get_info(file_info& info, abort_callback& aborter) {
-        aborter.check(); track_to_info(track_, info);
-        if (decoder_.is_valid()) {
-            if (audio_info_.get_length() > 0) info.set_length(audio_info_.get_length());
-            for (t_size i = 0; i < audio_info_.info_get_count(); ++i)
-                info.info_set(audio_info_.info_enum_name(i), audio_info_.info_enum_value(i));
-        }
+        aborter.check();
+        track_to_info(track_, info, decoder_.is_valid() ? &audio_info_ : nullptr);
     }
     t_filestats2 get_stats2(unsigned, abort_callback& aborter) {
         aborter.check();

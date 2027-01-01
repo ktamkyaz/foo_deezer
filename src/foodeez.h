@@ -78,7 +78,7 @@ const json* track_rows(const json& payload);
 TrackList tracks_from_payload(const json& value);
 std::string bytes(std::u8string_view text);
 int64_t track_id_from_path(const char* path);
-void track_to_info(const Track& track, file_info& info);
+void track_to_info(const Track& track, file_info& info, const file_info* decoded = nullptr);
 void to_json(json& value, const Track& track);
 void from_json(const json& value, Track& track);
 
