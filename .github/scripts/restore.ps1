@@ -11,7 +11,8 @@ function Get-BuildDependency($Url, $Hash) {
 
 New-Item -ItemType Directory -Force -Path '.cache/sdk', '.deps/sqlite3', '.deps/nlohmann' | Out-Null
 $sdk = Get-BuildDependency 'https://www.foobar2000.org/downloads/SDK-2026-10-01.7z' 'D4C55077336FAE81BF8DF0259B5B2748FA45EA84132C656EAD93EB123CBCDC26'
-tar.exe -xf $sdk -C .cache/sdk
+# Windows Server 2022's tar.exe lacks the LZMA codec used by this archive.
+& "$env:ProgramFiles\7-Zip\7z.exe" x $sdk '-o.cache/sdk' -y
 if ($LASTEXITCODE -ne 0) { throw 'SDK extraction failed' }
 
 $sqlite = Get-BuildDependency 'https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip' '0A9C8E34352DAD46006AA82836D5383BFF9DC6BC9CE5A60553C05AA30E6AD1F9'
